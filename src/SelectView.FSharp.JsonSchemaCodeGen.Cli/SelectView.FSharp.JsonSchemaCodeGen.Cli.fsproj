@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Packed into tools/ of the SelectView.FSharp.JsonSchemaCodeGen package and run by its build targets. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <IsPackable>false</IsPackable>
+    <Nullable>enable</Nullable>
+    <RollForward>Major</RollForward>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Compiled in, not referenced, so the library can depend on this project without a cycle. -->
+    <Compile Include="../SelectView.FSharp.JsonSchemaCodeGen/JsonSchemaCodeGen.fs" Link="JsonSchemaCodeGen.fs" />
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+  </ItemGroup>
+</Project>

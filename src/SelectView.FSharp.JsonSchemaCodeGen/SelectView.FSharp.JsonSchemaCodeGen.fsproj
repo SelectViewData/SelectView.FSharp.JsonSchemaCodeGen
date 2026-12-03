@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>SelectView.FSharp.JsonSchemaCodeGen</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>SelectView</Authors>
+    <Copyright>Copyright (c) SelectView</Copyright>
+    <Description>Generate typed F# records and validating System.Text.Json parsers from JSON Schema files at build time. Includes the JsonContracts runtime, an MSBuild integration and a generator API.</Description>
+    <PackageTags>fsharp;json-schema;jsonschema;codegen;system.text.json;validation;msbuild</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PublishRepositoryUrl>true</PublishRepositoryUrl>
+    <PackageProjectUrl>https://github.com/SelectViewData/SelectView.FSharp.JsonSchemaCodeGen</PackageProjectUrl>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <Nullable>enable</Nullable>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <TargetsForTfmSpecificContentInPackage>$(TargetsForTfmSpecificContentInPackage);PackGeneratorCli</TargetsForTfmSpecificContentInPackage>
+    <GeneratorCliOutput>$(MSBuildThisFileDirectory)../SelectView.FSharp.JsonSchemaCodeGen.Cli/bin/$(Configuration)/$(TargetFramework)/</GeneratorCliOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="JsonContracts.fs" />
+    <Compile Include="JsonSchemaCodeGen.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+    <None Include="build/SelectView.FSharp.JsonSchemaCodeGen.targets" Pack="true" PackagePath="build/;buildTransitive/" />
+  </ItemGroup>
+  <ItemGroup>
+    <PackageReference Include="FSharp.Core" />
+    <!-- Build order only: the CLI goes into tools/ of the package, not into the dependencies. -->
+    <ProjectReference Include="../SelectView.FSharp.JsonSchemaCodeGen.Cli/SelectView.FSharp.JsonSchemaCodeGen.Cli.fsproj" ReferenceOutputAssembly="false" PrivateAssets="all" />
+  </ItemGroup>
+  <Target Name="PackGeneratorCli">
+    <ItemGroup>
+      <TfmSpecificPackageFile Include="$(GeneratorCliOutput)*.dll;$(GeneratorCliOutput)*.runtimeconfig.json;$(GeneratorCliOutput)*.deps.json" PackagePath="tools/" />
+    </ItemGroup>
+    <Error Condition="!Exists('$(GeneratorCliOutput)SelectView.FSharp.JsonSchemaCodeGen.Cli.dll')" Text="Build the generator CLI before packing: $(GeneratorCliOutput)" />
+  </Target>
+</Project>

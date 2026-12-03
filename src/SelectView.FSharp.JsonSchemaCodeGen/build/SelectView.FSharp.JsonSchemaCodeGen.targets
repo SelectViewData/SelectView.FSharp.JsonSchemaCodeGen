@@ -1,0 +1,34 @@
+<Project>
+  <!--
+    Regenerates F# contracts from JSON Schema files before compilation.
+
+    <JsonSchemaContract Include="Contracts/job-parameters.schema.json"
+                        OutputPath="Contracts/JobParameters.g.fs"
+                        Namespace="MyApp.Contracts"
+                        TypeName="JobParameters" />
+
+    Optional metadata: ModuleName (defaults to TypeName).
+    The generated file must also be listed as a <Compile> item, in F# compile order.
+
+    The target is incremental per item: it runs the generator only when the output is missing or older than
+    the schema, the project file (item metadata), these targets or the generator CLI.
+  -->
+  <PropertyGroup>
+    <JsonSchemaCodeGenCliPath Condition="'$(JsonSchemaCodeGenCliPath)' == ''">$(MSBuildThisFileDirectory)../tools/SelectView.FSharp.JsonSchemaCodeGen.Cli.dll</JsonSchemaCodeGenCliPath>
+    <JsonSchemaCodeGenDotnetHost Condition="'$(JsonSchemaCodeGenDotnetHost)' == ''">$(DOTNET_HOST_PATH)</JsonSchemaCodeGenDotnetHost>
+    <JsonSchemaCodeGenDotnetHost Condition="'$(JsonSchemaCodeGenDotnetHost)' == ''">dotnet</JsonSchemaCodeGenDotnetHost>
+  </PropertyGroup>
+
+  <Target Name="GenerateJsonSchemaContracts"
+          BeforeTargets="CoreCompile"
+          Condition="'@(JsonSchemaContract)' != '' and '$(DesignTimeBuild)' != 'true'"
+          Inputs="%(JsonSchemaContract.FullPath);$(MSBuildProjectFullPath);$(MSBuildThisFileFullPath);$(JsonSchemaCodeGenCliPath)"
+          Outputs="%(JsonSchemaContract.OutputPath)">
+    <Error Condition="'%(JsonSchemaContract.OutputPath)' == '' or '%(JsonSchemaContract.Namespace)' == '' or '%(JsonSchemaContract.TypeName)' == ''"
+           Text="JsonSchemaContract '%(JsonSchemaContract.Identity)' needs OutputPath, Namespace and TypeName metadata." />
+
+    <Exec Command="&quot;$(JsonSchemaCodeGenDotnetHost)&quot; &quot;$(JsonSchemaCodeGenCliPath)&quot; --schema &quot;%(JsonSchemaContract.FullPath)&quot; --output &quot;%(JsonSchemaContract.OutputPath)&quot; --namespace &quot;%(JsonSchemaContract.Namespace)&quot; --type-name &quot;%(JsonSchemaContract.TypeName)&quot; --module-name &quot;%(JsonSchemaContract.ModuleName)&quot;" />
+    <!-- The CLI leaves an unchanged file untouched; touch it so the next build sees the output as up to date. -->
+    <Touch Files="%(JsonSchemaContract.OutputPath)" />
+  </Target>
+</Project>

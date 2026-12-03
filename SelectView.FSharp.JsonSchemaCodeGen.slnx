@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/SelectView.FSharp.JsonSchemaCodeGen/SelectView.FSharp.JsonSchemaCodeGen.fsproj" />
+    <Project Path="src/SelectView.FSharp.JsonSchemaCodeGen.Cli/SelectView.FSharp.JsonSchemaCodeGen.Cli.fsproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/SelectView.FSharp.JsonSchemaCodeGen.Tests/SelectView.FSharp.JsonSchemaCodeGen.Tests.fsproj" />
+  </Folder>
+</Solution>
