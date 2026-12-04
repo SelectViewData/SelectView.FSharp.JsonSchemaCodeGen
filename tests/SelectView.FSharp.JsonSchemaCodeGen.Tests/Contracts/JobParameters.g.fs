@@ -62,7 +62,7 @@ type JobParameters = {
 }
 
 module JobParameters =
-  let schemaHash = "sha256:38aeb3ceeab19d8a7f9f3301168ab6f2568b3688041095ff5714a5b41f0ec2d7"
+  let schemaHash = "sha256:2caadc396ea6739aa62546e4b704eff301a11d700c2689934a48808e1ac3c947"
 
   let parser =
     JsonObject.parse {

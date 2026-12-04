@@ -8,7 +8,8 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
-    <!-- Compiled in, not referenced, so the library can depend on this project without a cycle. -->
+    <!-- Compiled in (the generator validates defaults with the runtime), not referenced, so the library can depend on this project without a cycle. -->
+    <Compile Include="../SelectView.FSharp.JsonSchemaCodeGen/JsonContracts.fs" Link="JsonContracts.fs" />
     <Compile Include="../SelectView.FSharp.JsonSchemaCodeGen/JsonSchemaCodeGen.fs" Link="JsonSchemaCodeGen.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>

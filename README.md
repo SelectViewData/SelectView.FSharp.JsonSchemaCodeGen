@@ -8,7 +8,7 @@ generates an F# file from it with:
 - one record for each object in the schema,
 - a parser that checks the JSON against the schema **and** builds the record
   in the same pass,
-- a `schemaHash` that changes when the schema changes,
+- a `schemaHash` that changes when the contract changes, and only then,
 - a `contract` value you pass to `JsonContract.parseString` (JSON text) or
   `JsonContract.parse` (a `JsonElement`).
 
@@ -39,10 +39,11 @@ constructs on one typed path. You get:
   document with five problems returns five errors, each with a JSON path such
   as `$.targets[0].id`.
 - **No silent gaps.** A keyword the generator does not understand (`$ref`,
-  `oneOf`, `format`, ...) fails the build. So does a known keyword on a type
+  `oneOf`, `uniqueItems`, ...) or a `format` outside its list fails the build. So does a known keyword on a type
   it does not apply to (`minimum` on a string, `items` on an object), an
   empty `enum`, a `required` name that is not in `properties`, contradictory
-  bounds (`minimum` > `maximum`) and an invalid `pattern`. Nothing is ignored.
+  bounds (`minimum` > `maximum`), an invalid `pattern` and a `default` that
+  does not match its own schema. Nothing is ignored.
 - **Missing is not null.** As in JSON Schema, an optional property may be
   missing, but only a nullable property (`"type": ["string", "null"]`) may be
   `null`.
@@ -154,7 +155,7 @@ type SyncJobParameters = {
 }
 
 module SyncJobParameters =
-  let schemaHash = "sha256:634a6753080c62ccd03b58385f9aeaa36f15ae96b5691385061e21c38f07451f"
+  let schemaHash = "sha256:c42fab3f311a8d5c80b11fd1b30b9e9bd0b4f6f12fa0bc28f787bee23c5de69e"
 
   let parser =
     JsonObject.parse {
@@ -264,11 +265,24 @@ the schema file:
 
 ### Schema hash
 
-`schemaHash` is the SHA-256 of the canonical schema JSON: object keys sorted,
-whitespace removed. Formatting changes and reordered keys keep the hash; any
-real change produces a new one. Store it next to persisted payloads, or log it,
-when you need to know which schema version a document was checked against.
-The contract exposes it as `contract.SchemaHash`.
+`schemaHash` identifies the contract, not the file. It is the SHA-256 of a
+canonical form of the *parsed* schema, in the spirit of Avro's Parsing
+Canonical Form: only what the generated parser checks goes in, in a fixed
+order, with numbers written one way.
+
+| Change | Hash |
+| --- | --- |
+| `$schema`, `title`, `description` | same |
+| whitespace, key order | same |
+| order of `required`, `enum`, `"type": ["string", "null"]` vs `["null", "string"]` | same |
+| number spelling: `1` vs `1.0`, `1e2` vs `100` | same |
+| a type, nullability, `required`, a property name | new |
+| `minimum`, `maximum`, `minLength`, `maxLength`, `pattern`, `enum` values, `minItems`, `maxItems`, `format` | new |
+| a `default` value | new |
+
+Store it next to persisted payloads, or log it, when you need to know which
+contract a document was checked against. The contract exposes it as
+`contract.SchemaHash`.
 
 ## Supported JSON Schema
 
@@ -281,13 +295,16 @@ it accepts maps to plain F# without surprises.
 | --- | --- | --- |
 | `"type": "string"` | `string` | `Json.string` |
 | `"type": "string"` with `enum` | `string` | `Json.string \|> Constraint.oneOf [...]` |
+| `"type": "string"` with `format` | see [Formats](#formats) | `Json.string \|> Format.uuid` (...) |
 | `"type": "integer"` | `int` | `Json.int32` |
 | `"type": "number"` | `decimal` | `Json.decimal` |
 | `"type": "boolean"` | `bool` | `Json.bool` |
 | `"type": "array"` | `'T list` | `Json.array itemParser` |
 | `"type": "object"` | a nested record | `<Record>.parser` |
+| `"type": "object"` without properties | a field-less struct (see [Empty objects](#empty-objects)) | `JsonObject.empty \|> Json.map ...` |
 | `"type": ["<type>", "null"]` | `'T option` | `Json.nullable parser` |
 | property not in `required` | `'T option` | `Field.optional` / `Field.optionalNullable` |
+| property not in `required`, with `default` | `'T` (`'T option` if nullable) | `Field.optionalWithDefault` |
 
 ### Optional and nullable properties
 
@@ -301,6 +318,138 @@ generated parser. All four combinations give at most one `option`:
 | in `required`, `"type": ["string", "null"]` | `string option` | `Field.required name (Json.nullable Json.string)` | `Required` error | `None` | `Some "a"` |
 | not in `required`, `"type": "string"` | `string option` | `Field.optional name Json.string` | `None` | `ExpectedString` error | `Some "a"` |
 | not in `required`, `"type": ["string", "null"]` | `string option` | `Field.optionalNullable name Json.string` | `None` | `None` | `Some "a"` |
+| not in `required`, `"type": "string"`, `"default": "d"` | `string` | `Field.optionalWithDefault name "d" Json.string` | `"d"` | `ExpectedString` error | `"a"` |
+| not in `required`, `"type": ["string", "null"]`, `"default": "d"` | `string option` | `Field.optionalWithDefault name (Some "d") (Json.nullable Json.string)` | `Some "d"` | `None` | `Some "a"` |
+
+### Defaults
+
+`default` replaces a *missing* property, so it is accepted only where a
+property can be missing: on a property that is not in `required`. On a
+required property, on the root schema or on `items` it fails generation
+rather than being ignored.
+
+The value must be valid against the property's own schema: type,
+nullability, `minimum`/`maximum`, `minLength`/`maxLength`, `pattern`,
+`enum`, `minItems`/`maxItems`, `format`, and for objects every nested rule
+including `required` and `additionalProperties: false`. The generator checks
+it with the same `JsonContracts` parsers that the generated code uses, so a
+default can never be something the parser itself would reject.
+
+```json
+"limit":    { "type": "integer", "minimum": 1, "maximum": 500, "default": 50 },
+"label":    { "type": ["string", "null"], "default": "abc" },
+"settings": { "type": "object", "additionalProperties": false, "required": ["size"],
+              "properties": { "size": { "type": "integer" }, "mode": { "type": "string", "default": "compact" } },
+              "default": { "size": 3 } }
+```
+
+```fsharp
+  Limit: int
+  Label: string option
+  Settings: SampleSettings
+...
+Field.optionalWithDefault "limit" 50 (Json.int32 |> Constraint.minimum 1 |> Constraint.maximum 500)
+Field.optionalWithDefault "label" (Some "abc") (Json.nullable (Json.string))
+Field.optionalWithDefault "settings" ({ Mode = "compact"; Size = 3 } : SampleSettings) (SampleSettings.parser)
+```
+
+A non-nullable property with a default has no `option`: it is never missing.
+An explicit `null` is still an error (`ExpectedInteger` for `limit`); only a
+missing property gets the default. A nullable property keeps its `option`:
+`"default": null` gives `None`, and an explicit `null` gives `None`.
+
+The default is rendered as the F# value the parser would return for it:
+strings, numbers, booleans, `None`/`Some`, lists, records (with an
+annotation, and with missing fields filled from their own defaults), empty
+structs and the format types (`System.Guid "..."`, `System.DateOnly(2024, 2,
+29)`, `System.DateTimeOffset.ParseExact(...)`, ...).
+
+### Formats
+
+`format` applies to strings only, and only these values are supported; any
+other value fails generation with the list of supported ones. The field gets
+a .NET type, and a string that does not match gives `InvalidFormat`.
+
+| `format` | F# type | Accepted strings |
+| --- | --- | --- |
+| `uuid` | `System.Guid` | RFC 9562 hyphenated form: `8-4-4-4-12` hexadecimal digits, upper or lower case. No braces, no `0x`, no whitespace, no 32-digit form. |
+| `date-time` | `System.DateTimeOffset` | RFC 3339 `date-time`: `YYYY-MM-DD` `T`/`t` `HH:MM:SS[.frac]` then `Z`/`z` or `±HH:MM`. The offset is required. The date must exist (`2023-02-29` fails), hours 00–23, minutes and seconds 00–59, offset at most ±14:00 (the `DateTimeOffset` range). |
+| `date` | `System.DateOnly` | RFC 3339 `full-date`: `YYYY-MM-DD`, a real calendar date, year 0001 or later. |
+| `time` | `System.TimeOnly` | RFC 3339 `full-time` **in UTC**: `HH:MM:SS[.frac]` then `Z`, `z`, `+00:00` or `-00:00`. |
+| `uri` | `System.Uri` | An absolute RFC 3986 URI with a scheme (`https://...`, `urn:...`, `mailto:...`): only URI characters and valid `%XX` escapes. Relative references, local paths (`/tmp/x`, `C:\x`) and spaces fail. |
+
+Fractions of a second may have any number of digits; digits after the
+seventh are below .NET's 100 ns resolution and are truncated. Leap seconds
+(`:60`) are rejected, since .NET types cannot hold them.
+
+**Why `time` requires `Z`.** In JSON Schema, `time` is RFC 3339 `full-time`,
+which always carries an offset (`09:30:00Z`, `09:30:00+02:00`); `09:30:00` is
+not a valid `time`. A `TimeOnly` has no offset to keep, and moving a
+time-of-day to UTC without a date can cross midnight. So the parser accepts
+exactly the offsets that lose nothing (zero) and reads the value as a UTC
+time of day; `09:30:00` and `09:30:00+02:00` give `InvalidFormat`. Every
+accepted value is a valid JSON Schema `time`. Note that `System.Text.Json`
+writes a `TimeOnly` as `09:30:00` (no `Z`), so a .NET producer must format
+the value as `HH:mm:ss'Z'` itself. If you need a local wall-clock time, use a
+plain string with a `pattern` instead.
+
+Other string keywords on the same schema still apply, to the raw string,
+before the conversion:
+
+```json
+"id": { "type": "string", "format": "uuid", "pattern": "^[0-9a-f-]+$" }
+```
+
+```fsharp
+Field.required "id" (Json.string |> Constraint.pattern "^[0-9a-f-]+$" |> Format.uuid)
+```
+
+### Descriptions
+
+A non-blank `description` on an object schema (the root, a nested object or
+an array item object) or on a property becomes a
+`System.ComponentModel.DescriptionAttribute`, which tools such as
+`Microsoft.AspNetCore.OpenApi` read:
+
+```fsharp
+[<CLIMutable>]
+[<System.ComponentModel.Description("Sync job parameters.")>]
+type SyncJobParameters = {
+  [<System.ComponentModel.Description("Company code, upper case.")>]
+  CompanyId: string
+  ...
+}
+```
+
+The attribute is fully qualified, so the file does not `open
+System.ComponentModel` and its names cannot clash with yours. No `///`
+comments are generated. `description` and `title` must be strings;
+`title` and `$schema` are not rendered.
+
+### Empty objects
+
+An object with no properties (`"properties": {}` or no `properties` at all,
+still with `"additionalProperties": false`) cannot be an F# record, which
+needs at least one field. It becomes a field-less struct:
+
+```fsharp
+[<Struct; CustomEquality; NoComparison>]
+[<System.ComponentModel.Description("A message with no payload.")>]
+type Marker =
+  override _.Equals(other: obj) = other :? Marker
+  override _.GetHashCode() = 0
+
+module Marker =
+  let parser =
+    JsonObject.empty |> Json.map (fun () -> Marker())
+```
+
+Create a value with `Marker()`. All values are equal (`Marker() = Marker()`,
+also inside records, tuples and lists), and `System.Text.Json` serializes it
+as `{}`. The equality is written out because F# compiles `=` on tuples and
+records that hold a plain `struct end` value to `false`.
+`JsonObject.empty` accepts only an object: a property gives
+`UnknownProperty`, another JSON kind gives `ExpectedObject`.
 
 ### Root schemas that are not objects
 
@@ -327,31 +476,35 @@ otherwise ignore it.
 
 | Keyword | Applies to | Generated check |
 | --- | --- | --- |
-| `$schema`, `title`, `description` | all | none (documentation only) |
+| `$schema`, `title` | all | none (documentation only; must be strings) |
+| `description` | all | none; on objects and properties, a `Description` attribute |
 | `type` | all | value kind (one non-null type, optionally with `"null"`) |
+| `default` | optional properties | `Field.optionalWithDefault`; checked against the schema at build time |
 | `properties`, `required` | object | `Field.required` / `Field.optional` / `Field.optionalNullable` |
 | `additionalProperties` | object | must be `false`; extra properties give `UnknownProperty` |
 | `enum` | string | `Constraint.oneOf` |
 | `minLength`, `maxLength` | string | `Constraint.minLength`, `Constraint.maxLength` (Unicode code points) |
 | `pattern` | string | `Constraint.pattern` (.NET regex, 100 ms timeout) |
+| `format` | string | `Format.uuid`, `Format.dateTime`, `Format.date`, `Format.time`, `Format.uri` |
 | `minimum`, `maximum` | integer | `Constraint.minimum`, `Constraint.maximum` |
 | `minimum`, `maximum` | number | `Constraint.decimalMinimum`, `Constraint.decimalMaximum` |
 | `items` | array | item parser (objects become `<Parent><Property>Item` records) |
 | `minItems`, `maxItems` | array | `Constraint.minItems`, `Constraint.maxItems` |
 
 All keywords on one schema must hold together, as in JSON Schema. A string
-with `enum`, `minLength`, `maxLength` and `pattern` checks all four, in that
-order: `Json.string |> Constraint.minLength … |> Constraint.maxLength … |>
-Constraint.pattern … |> Constraint.oneOf [ … ]`.
+with `enum`, `minLength`, `maxLength`, `pattern` and `format` checks all
+five, in that order: `Json.string |> Constraint.minLength … |>
+Constraint.maxLength … |> Constraint.pattern … |> Constraint.oneOf [ … ] |>
+Format.…`.
 
 Every other keyword fails generation with `UnsupportedKeyword`, including
 `$ref`, `$defs`, `oneOf`, `anyOf`, `allOf`, `not`, `const`,
-`if`/`then`/`else`, `format`, `default`, `uniqueItems`, `exclusiveMinimum`
-and `patternProperties`.
+`if`/`then`/`else`, `uniqueItems`, `exclusiveMinimum` and
+`patternProperties`.
 
 The generator also checks, at build time:
 
-- every object has `"additionalProperties": false` and at least one property,
+- every object has `"additionalProperties": false`,
 - every name in `required` is defined in `properties`,
 - every array has `items`,
 - `enum` is a non-empty array of strings; it contains `null` exactly when
@@ -361,6 +514,9 @@ The generator also checks, at build time:
 - `minLength`, `maxLength`, `minItems`, `maxItems` are non-negative integers,
 - `minimum` ≤ `maximum`, `minLength` ≤ `maxLength`, `minItems` ≤ `maxItems`,
 - `pattern` is a valid .NET regular expression,
+- `format` is one of `uuid`, `date-time`, `date`, `time`, `uri`,
+- `default` is only on optional properties, and is valid against its schema,
+- `title` and `description` are strings,
 - there are no recursive schemas (there is no `$ref` to recurse with).
 
 Where the runtime differs from JSON Schema, it says so:
@@ -467,6 +623,9 @@ match JsonSchemaCodeGen.generate options (File.ReadAllText "Contracts/sync-job.s
 | integer `"maximum": 3000000000` | `$.properties.limit.maximum` | `Expected an integer between -2147483648 and 2147483647.` |
 | `"minLength": 3, "maxLength": 2` | `$.properties.code` | `minLength (3) is greater than maxLength (2).` |
 | `"pattern": "^(a"` | `$.properties.code.pattern` | `Invalid regular expression: ...` |
+| `"format": "email"` | `$.properties.email.format` | `Unsupported format 'email'. Supported formats: uuid, date-time, date, time, uri.` |
+| `"default": 1` on a required property | `$.properties.limit.default` | `default is not allowed on a required property: a required property is never missing.` |
+| `"minimum": 1, "default": 0` | `$.properties.limit.default` | `default does not match the property schema: default must be greater than or equal to 1.` |
 
 ## Keep the generated file in sync
 
@@ -516,6 +675,7 @@ type JsonContractError = {
 | `MinItems`, `MaxItems` | array too short or too long |
 | `Pattern` | string does not match `pattern`, or the regex timed out |
 | `EnumValue` | string not in `enum` |
+| `InvalidFormat` | string does not match its `format` (`uuid`, `date-time`, `date`, `time`, `uri`) |
 
 Messages name the property (`"limit must be an integer."`). An error on the
 root value itself has path `$` and says `Root value`, for example
@@ -551,10 +711,11 @@ let pageContract = JsonContract.create "page-v1" pageParser
 
 | Module | Functions |
 | --- | --- |
-| `Json` | `string`, `int32`, `decimal`, `bool`, `array`, `nullable` |
+| `Json` | `string`, `int32`, `decimal`, `bool`, `array`, `nullable`, `map` |
 | `Constraint` | `minimum`, `maximum`, `decimalMinimum`, `decimalMaximum`, `minLength`, `maxLength`, `pattern`, `oneOf`, `minItems`, `maxItems` |
+| `Format` | `uuid`, `dateTime`, `date`, `time`, `uri` (each turns a `JsonParser<string>` into a parser of the .NET type) |
 | `Field` | `required`, `optional`, `optionalNullable`, `optionalWithDefault` |
-| `JsonObject` | `parse { let! ... and! ... return ... }` |
+| `JsonObject` | `parse { let! ... and! ... return ... }`, `empty` (an object with no properties) |
 | `JsonContract` | `create`, `parse`, `parseString` |
 
 The `Field` functions follow JSON Schema: a missing property and a `null`
@@ -591,10 +752,13 @@ dotnet test --solution SelectView.FSharp.JsonSchemaCodeGen.slnx
 ```
 
 The test project uses the package's own MSBuild targets: it generates
-`tests/.../Contracts/JobParameters.g.fs` from `job-parameters.schema.json`
-and `Orders.g.fs` from `orders.schema.json` (a root array of objects), then
-tests the generated parsers and checks that the committed files match the
-schemas.
+`tests/.../Contracts/JobParameters.g.fs` from `job-parameters.schema.json`,
+`Orders.g.fs` from `orders.schema.json` (a root array of objects),
+`CatalogItem.g.fs` from `catalog-item.schema.json` (descriptions, defaults,
+all formats, empty objects) and `Marker.g.fs` from `marker.schema.json` (an
+empty root object), then tests the generated parsers, their equality and
+`System.Text.Json` serialization, and checks that the committed files match
+the schemas.
 
 To build the package locally:
 

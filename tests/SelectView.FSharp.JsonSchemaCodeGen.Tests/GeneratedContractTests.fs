@@ -3,7 +3,11 @@
 module SelectView.FSharp.JsonSchemaCodeGen.Tests.GeneratedContractTests
 
 open System
+open System.ComponentModel
 open System.IO
+open System.Reflection
+open System.Text.Json
+open System.Text.Json.Schema
 open SelectView.FSharp.JsonSchemaCodeGen
 open SelectView.FSharp.JsonSchemaCodeGen.JsonContracts
 open SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts
@@ -28,6 +32,8 @@ let private withProperties (properties: string) =
 [<Theory>]
 [<InlineData("job-parameters.schema.json", "JobParameters.g.fs", "JobParameters")>]
 [<InlineData("orders.schema.json", "Orders.g.fs", "Orders")>]
+[<InlineData("catalog-item.schema.json", "CatalogItem.g.fs", "CatalogItem")>]
+[<InlineData("marker.schema.json", "Marker.g.fs", "Marker")>]
 let ``checked-in generated source matches the schema`` (schemaFile: string, sourceFile: string, typeName: string) =
   let file name = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Contracts", name))
 
@@ -273,3 +279,218 @@ let ``root array constraints and root kind are checked`` () =
     Assert.Equal(("$", JsonContractErrorCode.ExpectedArray), (expectedArray.Path, expectedArray.Code))
     Assert.Equal("Root value must be an array.", expectedArray.Message)
   | other -> failwith $"Expected one error for each document but got %A{other}."
+
+// CatalogItem.g.fs: description, empty objects, defaults and formats.
+
+let private parseCatalog = JsonContract.parseString CatalogItem.contract
+
+let private catalogErrors json =
+  match parseCatalog json with
+  | Ok value -> failwith $"Expected validation errors but got %A{value}."
+  | Error errors -> errors |> List.map (fun error -> error.Path, error.Code) |> List.sort
+
+let private catalogValue json =
+  match parseCatalog json with
+  | Ok value -> value
+  | Error errors -> failwith $"Expected a parsed catalog item but got %A{errors}."
+
+let private catalogWith (properties: string) =
+  """{"id":"123e4567-e89b-12d3-a456-426614174000","createdAt":"2024-02-29T13:45:30.5+02:00","marker":{}"""
+  + properties
+  + "}"
+
+[<Fact>]
+let ``missing optional properties take their schema defaults`` () =
+  Assert.Equal(
+    {
+      CreatedAt = DateTimeOffset(2024, 2, 29, 13, 45, 30, 500, TimeSpan.FromHours 2.0)
+      Enabled = true
+      Flags = None
+      Homepage = None
+      Id = Guid "123e4567-e89b-12d3-a456-426614174000"
+      Label = Some "abc"
+      LegacyId = None
+      Limit = 50
+      Marker = CatalogItemMarker()
+      Offset = -1
+      OpensAt = TimeOnly(9, 30)
+      Ratio = 0.25M
+      ReleaseDate = DateOnly(2024, 2, 29)
+      Settings = {
+        Marker = CatalogItemSettingsMarker()
+        Mode = "compact"
+        Note = None
+        Size = 3
+      }
+      Tags = [ "a"; "b" ]
+    },
+    catalogValue (catalogWith "")
+  )
+
+[<Fact>]
+let ``present values replace the defaults`` () =
+  let value =
+    catalogValue (
+      catalogWith
+        ""","legacyId":"00000000-0000-0000-0000-00000000000a","releaseDate":"2025-01-31","opensAt":"17:00:00.125z",
+           "homepage":"https://example.com/x","limit":500,"offset":0,"ratio":1,"enabled":false,"label":"x",
+           "tags":[],"flags":[{},{}],"settings":{"size":1,"mode":"full","note":"n","marker":{}}"""
+    )
+
+  Assert.Equal(Some(Guid "00000000-0000-0000-0000-00000000000a"), value.LegacyId)
+  Assert.Equal(DateOnly(2025, 1, 31), value.ReleaseDate)
+  Assert.Equal(TimeOnly(17, 0, 0, 125), value.OpensAt)
+  Assert.Equal(Some(Uri "https://example.com/x"), value.Homepage)
+  Assert.Equal((500, 0, 1M, false), (value.Limit, value.Offset, value.Ratio, value.Enabled))
+  Assert.Equal(Some "x", value.Label)
+  Assert.Equal<string list>([], value.Tags)
+  Assert.Equal(Some [ CatalogItemFlagsItem(); CatalogItemFlagsItem() ], value.Flags)
+
+  Assert.Equal(
+    {
+      Marker = CatalogItemSettingsMarker()
+      Mode = "full"
+      Note = Some "n"
+      Size = 1
+    },
+    value.Settings
+  )
+
+[<Fact>]
+let ``explicit null is an error for a non-nullable default and None for a nullable one`` () =
+  Assert.Equal<(string * JsonContractErrorCode) list>(
+    [ "$.limit", JsonContractErrorCode.ExpectedInteger ],
+    catalogErrors (catalogWith ""","limit":null""")
+  )
+
+  let value = catalogValue (catalogWith ""","label":null,"homepage":null""")
+  Assert.Equal(None, value.Label)
+  Assert.Equal(None, value.Homepage)
+
+[<Fact>]
+let ``formats and the string keywords next to them are enforced`` () =
+  let errors =
+    catalogErrors
+      """{"id":"123e4567e89b12d3a456426614174000","createdAt":"2024-02-29T13:45:30","marker":{},
+          "legacyId":"123E4567-E89B-12D3-A456-426614174000","releaseDate":"2023-02-29","opensAt":"09:30:00+02:00",
+          "homepage":"/tmp/report.txt"}"""
+
+  Assert.Equal<(string * JsonContractErrorCode) list>(
+    List.sort [
+      "$.id", JsonContractErrorCode.InvalidFormat
+      "$.createdAt", JsonContractErrorCode.InvalidFormat
+      "$.legacyId", JsonContractErrorCode.Pattern
+      "$.releaseDate", JsonContractErrorCode.InvalidFormat
+      "$.opensAt", JsonContractErrorCode.InvalidFormat
+      "$.homepage", JsonContractErrorCode.InvalidFormat
+    ],
+    errors
+  )
+
+  Assert.Equal<(string * JsonContractErrorCode) list>(
+    [ "$.homepage", JsonContractErrorCode.MaxLength ],
+    catalogErrors (catalogWith ""","homepage":"https://example.com/a-very-long-path-that-is-too-long" """)
+  )
+
+[<Fact>]
+let ``empty objects reject properties and other kinds`` () =
+  Assert.Equal<(string * JsonContractErrorCode) list>(
+    List.sort [
+      "$.marker.x", JsonContractErrorCode.UnknownProperty
+      "$.flags[1]", JsonContractErrorCode.ExpectedObject
+      "$.settings.marker.y", JsonContractErrorCode.UnknownProperty
+    ],
+    catalogErrors
+      """{"id":"123e4567-e89b-12d3-a456-426614174000","createdAt":"2024-02-29T13:45:30Z","marker":{"x":1},
+          "flags":[{},[]],"settings":{"size":1,"marker":{"y":null}}}"""
+  )
+
+  Assert.Equal<(string * JsonContractErrorCode) list>(
+    [ "$.marker", JsonContractErrorCode.Required ],
+    catalogErrors """{"id":"123e4567-e89b-12d3-a456-426614174000","createdAt":"2024-02-29T13:45:30Z"}"""
+  )
+
+[<Fact>]
+let ``empty root object contract accepts only {}`` () =
+  let parseMarker = JsonContract.parseString Marker.contract
+
+  Assert.Equal(Ok(Marker()), parseMarker "{}")
+
+  match parseMarker """{"a":1}""", parseMarker "[]" with
+  | Error [ unknown ], Error [ expectedObject ] ->
+    Assert.Equal(("$.a", JsonContractErrorCode.UnknownProperty), (unknown.Path, unknown.Code))
+    Assert.Equal(("$", JsonContractErrorCode.ExpectedObject), (expectedObject.Path, expectedObject.Code))
+  | other -> failwith $"Expected one error for each document but got %A{other}."
+
+[<Fact>]
+let ``empty object types have structural equality`` () =
+  Assert.True(Marker() = Marker())
+  Assert.True(CatalogItemMarker() = CatalogItemMarker())
+  Assert.Equal(Marker().GetHashCode(), Marker().GetHashCode())
+  Assert.True((Marker(), 1) = (Marker(), 1))
+  Assert.True([ CatalogItemFlagsItem() ] = [ CatalogItemFlagsItem() ])
+  Assert.True(Some(CatalogItemMarker()) = Some(CatalogItemMarker()))
+  Assert.False(box (Marker()) = box (CatalogItemMarker()))
+  Assert.Equal(catalogValue (catalogWith ""), catalogValue (catalogWith ""","marker":{ }"""))
+
+[<Fact>]
+let ``empty object types serialize with System.Text.Json as {}`` () =
+  Assert.Equal("{}", JsonSerializer.Serialize(Marker()))
+  Assert.Equal("{}", JsonSerializer.Serialize(CatalogItemMarker()))
+  Assert.Equal(Marker(), Assert.IsType<Marker>(JsonSerializer.Deserialize("{}", typeof<Marker>)))
+
+  let settings = JsonSerializer.Serialize((catalogValue (catalogWith "")).Settings)
+  Assert.Equal("""{"Marker":{},"Mode":"compact","Note":null,"Size":3}""", settings)
+
+[<Fact>]
+let ``empty object types export an object JSON schema with no properties`` () =
+  // Microsoft.AspNetCore.OpenApi builds its schemas with this exporter.
+  let schema = JsonSchemaExporter.GetJsonSchemaAsNode(JsonSerializerOptions.Default, typeof<Marker>)
+  Assert.Equal("""{"type":"object"}""", schema.ToJsonString())
+
+[<Fact>]
+let ``formatted fields serialize back to strings that the contract accepts`` () =
+  let value = catalogValue (catalogWith ""","homepage":"https://example.com/x" """)
+  let json = JsonSerializer.Serialize {| id = value.Id; createdAt = value.CreatedAt; releaseDate = value.ReleaseDate; homepage = value.Homepage |}
+
+  Assert.Equal(
+    """{"createdAt":"2024-02-29T13:45:30.5+02:00","homepage":"https://example.com/x","id":"123e4567-e89b-12d3-a456-426614174000","releaseDate":"2024-02-29"}""",
+    json
+  )
+
+[<Fact>]
+let ``description becomes System.ComponentModel.Description on types and properties`` () =
+  let description (provider: ICustomAttributeProvider) =
+    provider.GetCustomAttributes(typeof<DescriptionAttribute>, false)
+    |> Array.map (fun attribute -> (attribute :?> DescriptionAttribute).Description)
+
+  Assert.Equal<string array>([| "An item in the \"catalog\"." |], description typeof<CatalogItem>)
+  Assert.Equal<string array>([| "Item id." |], description (nonNull (typeof<CatalogItem>.GetProperty "Id")))
+  Assert.Equal<string array>([| "Display settings." |], description typeof<CatalogItemSettings>)
+  Assert.Equal<string array>([| "Marks the item." |], description typeof<CatalogItemMarker>)
+  Assert.Equal<string array>([| "A message with no payload." |], description typeof<Marker>)
+  Assert.Empty(description (nonNull (typeof<CatalogItem>.GetProperty "Limit")))
+
+[<Fact>]
+let ``schema hash of the checked-in contract ignores annotations and formatting`` () =
+  let schema = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Contracts", "catalog-item.schema.json"))
+
+  let options = {
+    Namespace = "Other"
+    TypeName = "CatalogItem"
+    ModuleName = "CatalogItem"
+  }
+
+  let reformatted =
+    schema
+      .Replace("\"description\": \"Item id.\", ", "")
+      .Replace("\"title\": \"Catalog item\",", "\"title\": \"Renamed\",")
+      .Replace("\"required\": [\"id\", \"createdAt\", \"marker\"]", "\"required\": [\"marker\", \"id\", \"createdAt\"]")
+      .Replace("\"default\": 50", "\"default\": 5e1")
+      .Replace("\"enum\": [\"compact\", \"full\"]", "\"enum\": [\"full\", \"compact\"]")
+
+  Assert.NotEqual<string>(schema, reformatted)
+
+  match JsonSchemaCodeGen.generate options reformatted with
+  | Ok source -> Assert.Contains($"let schemaHash = \"{CatalogItem.schemaHash}\"", source)
+  | Error error -> failwith (GeneratorError.message error)

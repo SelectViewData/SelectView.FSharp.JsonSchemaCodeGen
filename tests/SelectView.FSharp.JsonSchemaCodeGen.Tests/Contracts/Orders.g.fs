@@ -82,7 +82,7 @@ module OrdersItem =
 type Orders = OrdersItem list
 
 module Orders =
-  let schemaHash = "sha256:6a25d8d0664f158f7d800e4927551e44c5856165e1030750d6a5e05f8f39e3ef"
+  let schemaHash = "sha256:684cb024c4295353ce88f038ef6588b8a441fcba7b308f133d9aa2773d5d19dc"
 
   let parser =
     Json.array (OrdersItem.parser) |> Constraint.minItems 1

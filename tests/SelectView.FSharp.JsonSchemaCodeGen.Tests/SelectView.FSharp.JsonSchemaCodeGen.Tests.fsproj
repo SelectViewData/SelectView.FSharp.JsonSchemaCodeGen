@@ -16,11 +16,21 @@
                         OutputPath="Contracts/Orders.g.fs"
                         Namespace="SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts"
                         TypeName="Orders" />
+    <JsonSchemaContract Include="Contracts/catalog-item.schema.json"
+                        OutputPath="Contracts/CatalogItem.g.fs"
+                        Namespace="SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts"
+                        TypeName="CatalogItem" />
+    <JsonSchemaContract Include="Contracts/marker.schema.json"
+                        OutputPath="Contracts/Marker.g.fs"
+                        Namespace="SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts"
+                        TypeName="Marker" />
     <None Include="Contracts/*.schema.json;Contracts/*.g.fs" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
     <Compile Include="Contracts/JobParameters.g.fs" />
     <Compile Include="Contracts/Orders.g.fs" />
+    <Compile Include="Contracts/CatalogItem.g.fs" />
+    <Compile Include="Contracts/Marker.g.fs" />
     <Compile Include="JsonContractsTests.fs" />
     <Compile Include="GeneratorTests.fs" />
     <Compile Include="GeneratedContractTests.fs" />

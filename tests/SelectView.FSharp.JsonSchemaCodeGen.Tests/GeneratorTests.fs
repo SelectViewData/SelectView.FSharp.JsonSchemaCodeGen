@@ -222,9 +222,6 @@ let ``objects inside a root array are validated`` () =
   generationError """{"type":"array","items":{"type":"object","properties":{"id":{"type":"integer"}}}}"""
   |> assertShapeError "$.items" "additionalProperties=false"
 
-  generationError """{"type":"array","items":{"type":"array","items":{"type":"object","additionalProperties":false,"properties":{}}}}"""
-  |> assertShapeError "$.items.items" "at least one property"
-
   generationError """{"type":["object","null"],"additionalProperties":false,"properties":{"1st":{"type":"integer"}}}"""
   |> assertShapeError "$.properties.1st" "invalid F# field identifier"
 
@@ -252,11 +249,11 @@ let ``module name can differ from type name`` () =
   Assert.Contains("type Sample = {", source)
   Assert.Contains("module SampleContract =", source)
 
+let private hashLine (source: string) =
+  source.Split('\n') |> Array.find (fun line -> line.Contains "schemaHash = ")
+
 [<Fact>]
 let ``schema hash ignores property order and whitespace`` () =
-  let hashLine (source: string) =
-    source.Split('\n') |> Array.find (fun line -> line.Contains "schemaHash = ")
-
   let first = generate """{"type":"object","additionalProperties":false,"properties":{"a":{"type":"string"},"b":{"type":"integer"}}}"""
 
   let reordered =
@@ -294,8 +291,8 @@ let ``title, description and $schema are allowed`` () =
 [<InlineData("allOf")>]
 [<InlineData("const")>]
 [<InlineData("if")>]
-[<InlineData("format")>]
-[<InlineData("default")>]
+[<InlineData("uniqueItems")>]
+[<InlineData("exclusiveMinimum")>]
 let ``unsupported keywords fail generation`` (keyword: string) =
   let schema = objectSchema (""""id":{"type":"string",""" + "\"" + keyword + "\":{}}") "\"id\""
 
@@ -315,11 +312,6 @@ let ``invalid JSON fails with InvalidSchema`` () =
 let ``objects must forbid additional properties`` () =
   generationError """{"type":"object","properties":{"id":{"type":"integer"}}}"""
   |> assertShapeError "$" "additionalProperties=false"
-
-[<Fact>]
-let ``objects must have at least one property`` () =
-  generationError """{"type":"object","additionalProperties":false,"properties":{}}"""
-  |> assertShapeError "$" "at least one property"
 
 [<Fact>]
 let ``schemas must declare a type`` () =
@@ -473,3 +465,326 @@ let ``generator options must be valid F# identifiers`` (ns: string, typeName: st
   match JsonSchemaCodeGen.generate options (objectSchema """"id":{"type":"integer"}""" "") with
   | Ok source -> failwith $"Expected invalid options to fail but got:\n{source}"
   | Error error -> assertShapeError "$" reason error
+
+// description
+
+[<Fact>]
+let ``description becomes a Description attribute on types and fields, never a doc comment`` () =
+  let source =
+    generate
+      """{"type":"object","additionalProperties":false,"description":"Root \"quoted\"\nline\\2",
+          "properties":{
+            "id":{"type":"integer","description":"The id."},
+            "plain":{"type":"string"},
+            "blank":{"type":"string","description":"  "},
+            "settings":{"type":"object","additionalProperties":false,"description":"Settings.",
+              "properties":{"x":{"type":"integer","description":"X."}}},
+            "items":{"type":"array","items":{"type":"object","additionalProperties":false,"description":"Item.","properties":{}}}}}"""
+
+  Assert.Contains(
+    "[<CLIMutable>]\n[<System.ComponentModel.Description(\"Root \\\"quoted\\\"\\nline\\\\2\")>]\ntype Sample = {",
+    source
+  )
+
+  Assert.Contains("  [<System.ComponentModel.Description(\"The id.\")>]\n  Id: int option\n", source)
+  Assert.Contains("  [<System.ComponentModel.Description(\"X.\")>]\n  X: int option\n", source)
+  Assert.Contains("[<CLIMutable>]\n[<System.ComponentModel.Description(\"Settings.\")>]\ntype SampleSettings = {", source)
+  Assert.Contains("  [<System.ComponentModel.Description(\"Settings.\")>]\n  Settings: SampleSettings option\n", source)
+  Assert.Contains("[<Struct; CustomEquality; NoComparison>]\n[<System.ComponentModel.Description(\"Item.\")>]\ntype SampleItemsItem =\n", source)
+  Assert.Contains("  Blank: string option\n", source)
+  Assert.DoesNotContain("  [<System.ComponentModel.Description(\"  \")>]", source)
+  Assert.DoesNotContain("///", source)
+  Assert.DoesNotContain("open System.ComponentModel", source)
+
+[<Theory>]
+[<InlineData("description")>]
+[<InlineData("title")>]
+let ``description and title must be strings`` (keyword: string) =
+  generationError (objectSchema ($$""""id":{"type":"integer","{{keyword}}":1}""") "")
+  |> assertShapeError $"$.properties.id.{keyword}" "Expected a string"
+
+  match JsonSchemaCodeGen.generate options ($$"""{"type":"object","additionalProperties":false,"{{keyword}}":null}""") with
+  | Ok source -> failwith $"Expected generation to fail but got:\n{source}"
+  | Error error -> assertShapeError $"$.{keyword}" "Expected a string" error
+
+// Empty objects
+
+[<Theory>]
+[<InlineData("""{"type":"object","additionalProperties":false}""")>]
+[<InlineData("""{"type":"object","additionalProperties":false,"properties":{}}""")>]
+[<InlineData("""{"type":"object","additionalProperties":false,"properties":{},"required":[]}""")>]
+let ``empty root object becomes an empty struct with equality`` (schema: string) =
+  let source = generate schema
+
+  Assert.Contains("[<Struct; CustomEquality; NoComparison>]\ntype Sample =\n  override _.Equals(other: obj) = other :? Sample\n", source)
+  Assert.Contains("JsonObject.empty |> Json.map (fun () -> Sample())", source)
+  Assert.Contains("JsonContract.create schemaHash parser", source)
+
+[<Fact>]
+let ``empty nested and array item objects become empty structs`` () =
+  let empty = """{"type":"object","additionalProperties":false}"""
+
+  let source =
+    generate (objectSchema ($"\"marker\":{empty},\"markers\":{{\"type\":\"array\",\"items\":{empty}}},\"maybe\":{{\"type\":[\"object\",\"null\"],\"additionalProperties\":false}}") "\"marker\"")
+
+  Assert.Contains("[<Struct; CustomEquality; NoComparison>]\ntype SampleMarker =\n  override _.Equals(other: obj) = other :? SampleMarker\n", source)
+  Assert.Contains("[<Struct; CustomEquality; NoComparison>]\ntype SampleMarkersItem =\n  override _.Equals(other: obj) = other :? SampleMarkersItem\n", source)
+  Assert.Contains("[<Struct; CustomEquality; NoComparison>]\ntype SampleMaybe =\n  override _.Equals(other: obj) = other :? SampleMaybe\n", source)
+  Assert.Contains("  Marker: SampleMarker\n", source)
+  Assert.Contains("  Markers: SampleMarkersItem list option\n", source)
+  Assert.Contains("  Maybe: SampleMaybe option\n", source)
+  Assert.Contains("""Field.required "marker" (SampleMarker.parser)""", source)
+  Assert.Contains("""Field.optional "markers" (Json.array (SampleMarkersItem.parser))""", source)
+  Assert.Contains("""Field.optionalNullable "maybe" (SampleMaybe.parser)""", source)
+
+[<Fact>]
+let ``empty objects must still forbid additional properties`` () =
+  generationError """{"type":"object"}""" |> assertShapeError "$" "additionalProperties=false"
+
+  generationError (objectSchema """"marker":{"type":"object","properties":{}}""" "")
+  |> assertShapeError "$.properties.marker" "additionalProperties=false"
+
+// format
+
+[<Fact>]
+let ``formats map to .NET types and run after the string constraints`` () =
+  let source =
+    generate (
+      objectSchema
+        """
+        "id":{"type":"string","format":"uuid","minLength":36,"maxLength":36,"pattern":"^[0-9a-f-]+$"},
+        "at":{"type":"string","format":"date-time"},
+        "on":{"type":["string","null"],"format":"date"},
+        "time":{"type":"string","format":"time","enum":["09:00:00Z","17:00:00Z"]},
+        "link":{"type":"string","format":"uri"},
+        "ids":{"type":"array","items":{"type":"string","format":"uuid"}}
+        """
+        "\"id\",\"at\",\"on\",\"time\",\"link\",\"ids\""
+    )
+
+  Assert.Contains("  Id: System.Guid\n", source)
+  Assert.Contains("  At: System.DateTimeOffset\n", source)
+  Assert.Contains("  On: System.DateOnly option\n", source)
+  Assert.Contains("  Time: System.TimeOnly\n", source)
+  Assert.Contains("  Link: System.Uri\n", source)
+  Assert.Contains("  Ids: System.Guid list\n", source)
+
+  Assert.Contains(
+    """Field.required "id" (Json.string |> Constraint.minLength 36 |> Constraint.maxLength 36 |> Constraint.pattern "^[0-9a-f-]+$" |> Format.uuid)""",
+    source
+  )
+
+  Assert.Contains("""Field.required "at" (Json.string |> Format.dateTime)""", source)
+  Assert.Contains("""Field.required "on" (Json.nullable (Json.string |> Format.date))""", source)
+  Assert.Contains("""Field.required "time" (Json.string |> Constraint.oneOf [ "09:00:00Z"; "17:00:00Z" ] |> Format.time)""", source)
+  Assert.Contains("""Field.required "link" (Json.string |> Format.uri)""", source)
+  Assert.Contains("""Field.required "ids" (Json.array (Json.string |> Format.uuid))""", source)
+
+[<Theory>]
+[<InlineData("email")>]
+[<InlineData("ipv4")>]
+[<InlineData("uri-reference")>]
+[<InlineData("UUID")>]
+let ``unsupported formats fail generation with the supported list`` (format: string) =
+  generationError (objectSchema ($$""""v":{"type":"string","format":"{{format}}"}""") "")
+  |> assertShapeError "$.properties.v.format" $"Unsupported format '{format}'. Supported formats: uuid, date-time, date, time, uri"
+
+[<Theory>]
+[<InlineData("""{"type":"integer","format":"int32"}""", "integer")>]
+[<InlineData("""{"type":"number","format":"double"}""", "number")>]
+[<InlineData("""{"type":"array","items":{"type":"string"},"format":"uuid"}""", "array")>]
+[<InlineData("""{"type":"boolean","format":"uuid"}""", "boolean")>]
+let ``format applies only to strings`` (property: string, schemaType: string) =
+  generationError (objectSchema (""""v":""" + property) "")
+  |> assertShapeError "$.properties.v.format" $"Keyword 'format' does not apply to type '{schemaType}'"
+
+[<Fact>]
+let ``format must be a string`` () =
+  generationError (objectSchema """"v":{"type":"string","format":1}""" "")
+  |> assertShapeError "$.properties.v.format" "Expected a string"
+
+// default
+
+let private defaultField (property: string) =
+  generate (objectSchema (""""v":""" + property) "")
+
+[<Fact>]
+let ``optional non-nullable property with a default is not an option`` () =
+  let source = defaultField """{"type":"integer","minimum":1,"default":50}"""
+  Assert.Contains("  V: int\n", source)
+  Assert.Contains("""Field.optionalWithDefault "v" 50 (Json.int32 |> Constraint.minimum 1)""", source)
+
+[<Fact>]
+let ``optional nullable property with a default stays an option`` () =
+  let nullDefault = defaultField """{"type":["string","null"],"default":null}"""
+  Assert.Contains("  V: string option\n", nullDefault)
+  Assert.Contains("""Field.optionalWithDefault "v" None (Json.nullable (Json.string))""", nullDefault)
+
+  let valueDefault = defaultField """{"type":["string","null"],"default":"abc"}"""
+  Assert.Contains("  V: string option\n", valueDefault)
+  Assert.Contains("""Field.optionalWithDefault "v" (Some "abc") (Json.nullable (Json.string))""", valueDefault)
+
+[<Theory>]
+[<InlineData("""{"type":"string","default":"a \"b\"\n"}""", "string", "\"a \\\"b\\\"\\n\"")>]
+[<InlineData("""{"type":"integer","default":-3}""", "int", "(-3)")>]
+[<InlineData("""{"type":"integer","default":1e2}""", "int", "100")>]
+[<InlineData("""{"type":"number","default":-0.5}""", "decimal", "(-0.5M)")>]
+[<InlineData("""{"type":"number","default":2}""", "decimal", "2M")>]
+[<InlineData("""{"type":"boolean","default":false}""", "bool", "false")>]
+[<InlineData("""{"type":["integer","null"],"default":-3}""", "int option", "(Some (-3))")>]
+[<InlineData("""{"type":"array","items":{"type":"integer"},"default":[]}""", "int list", "[]")>]
+[<InlineData("""{"type":"array","items":{"type":["string","null"]},"default":["a",null]}""", "string option list", "[ Some \"a\"; None ]")>]
+[<InlineData("""{"type":"array","items":{"type":"array","items":{"type":"boolean"}},"default":[[true],[]]}""", "bool list list", "[ [ true ]; [] ]")>]
+[<InlineData("""{"type":"string","format":"uuid","default":"123E4567-E89B-12D3-A456-426614174000"}""", "System.Guid", "(System.Guid \"123e4567-e89b-12d3-a456-426614174000\")")>]
+[<InlineData("""{"type":"string","format":"date-time","default":"2024-02-29t13:45:30.5z"}""", "System.DateTimeOffset", "(System.DateTimeOffset.ParseExact(\"2024-02-29T13:45:30.5000000+00:00\", \"o\", System.Globalization.CultureInfo.InvariantCulture))")>]
+[<InlineData("""{"type":"string","format":"date","default":"2024-02-29"}""", "System.DateOnly", "(System.DateOnly(2024, 2, 29))")>]
+[<InlineData("""{"type":"string","format":"time","default":"09:30:00.25Z"}""", "System.TimeOnly", "(System.TimeOnly.ParseExact(\"09:30:00.2500000\", \"o\", System.Globalization.CultureInfo.InvariantCulture))")>]
+[<InlineData("""{"type":"string","format":"uri","default":"https://example.com/a?b=c"}""", "System.Uri", "(System.Uri \"https://example.com/a?b=c\")")>]
+let ``defaults render as F# values of the field type`` (property: string, fieldType: string, defaultCode: string) =
+  let source = defaultField property
+  Assert.Contains($"  V: {fieldType}\n", source)
+  Assert.Contains($"Field.optionalWithDefault \"v\" {defaultCode} (", source)
+
+[<Fact>]
+let ``object defaults render as annotated records, filling missing fields from the schema`` () =
+  let source =
+    defaultField
+      """{"type":"object","additionalProperties":false,"required":["size"],"default":{"size":3,"tags":["x"]},
+          "properties":{
+            "size":{"type":"integer"},
+            "mode":{"type":"string","default":"compact"},
+            "note":{"type":["string","null"]},
+            "tags":{"type":"array","items":{"type":"string"}},
+            "marker":{"type":"object","additionalProperties":false,"default":{}}}}"""
+
+  Assert.Contains("  V: SampleV\n", source)
+
+  Assert.Contains(
+    """Field.optionalWithDefault "v" ({ Marker = SampleVMarker(); Mode = "compact"; Note = None; Size = 3; Tags = Some [ "x" ] } : SampleV) (SampleV.parser)""",
+    source
+  )
+
+[<Fact>]
+let ``empty object default renders the empty struct`` () =
+  let source = defaultField """{"type":"object","additionalProperties":false,"default":{}}"""
+  Assert.Contains("  V: SampleV\n", source)
+  Assert.Contains("""Field.optionalWithDefault "v" (SampleV()) (SampleV.parser)""", source)
+
+[<Fact>]
+let ``default is rejected where no property can be missing`` () =
+  generationError (objectSchema """"v":{"type":"integer","default":1}""" "\"v\"")
+  |> assertShapeError "$.properties.v.default" "default is not allowed on a required property"
+
+  generationError """{"type":"string","default":"a"}"""
+  |> assertShapeError "$.default" "default is only supported on optional object properties"
+
+  generationError """{"type":"object","additionalProperties":false,"default":{}}"""
+  |> assertShapeError "$.default" "default is only supported on optional object properties"
+
+  generationError (objectSchema """"v":{"type":"array","items":{"type":"integer","default":1}}""" "")
+  |> assertShapeError "$.properties.v.items.default" "default is only supported on optional object properties"
+
+  generationError """{"type":"array","items":{"type":"object","additionalProperties":false,"default":{}}}"""
+  |> assertShapeError "$.items.default" "default is only supported on optional object properties"
+
+[<Theory>]
+[<InlineData("""{"type":"integer","default":null}""", "default must be an integer.")>]
+[<InlineData("""{"type":"integer","default":"1"}""", "default must be an integer.")>]
+[<InlineData("""{"type":"integer","default":1.5}""", "default must be an integer")>]
+[<InlineData("""{"type":"integer","minimum":1,"default":0}""", "default must be greater than or equal to 1.")>]
+[<InlineData("""{"type":"number","maximum":1,"default":1.01}""", "default must be less than or equal to 1.")>]
+[<InlineData("""{"type":"string","minLength":2,"default":"a"}""", "default must have at least 2 characters.")>]
+[<InlineData("""{"type":"string","maxLength":1,"default":"ab"}""", "default must have at most 1 characters.")>]
+[<InlineData("""{"type":"string","pattern":"^a","default":"b"}""", "default has an invalid format.")>]
+[<InlineData("""{"type":"string","enum":["a"],"default":"b"}""", "default has an unsupported value.")>]
+[<InlineData("""{"type":["string","null"],"enum":["a",null],"default":"b"}""", "default has an unsupported value.")>]
+[<InlineData("""{"type":"string","format":"uuid","default":"x"}""", "default must be a UUID")>]
+[<InlineData("""{"type":"string","format":"date-time","default":"2024-01-01T00:00:00"}""", "default must be an RFC 3339 date-time")>]
+[<InlineData("""{"type":"string","format":"date","default":"2023-02-29"}""", "default must be an RFC 3339 date")>]
+[<InlineData("""{"type":"string","format":"time","default":"09:00:00+01:00"}""", "default must be an RFC 3339 time in UTC")>]
+[<InlineData("""{"type":"string","format":"uri","default":"/tmp/x"}""", "default must be an absolute URI.")>]
+[<InlineData("""{"type":"string","format":"uuid","maxLength":3,"default":"123e4567-e89b-12d3-a456-426614174000"}""", "default must have at most 3 characters.")>]
+[<InlineData("""{"type":"boolean","default":0}""", "default must be a boolean.")>]
+[<InlineData("""{"type":"array","items":{"type":"integer"},"minItems":1,"default":[]}""", "default must contain at least 1 items.")>]
+[<InlineData("""{"type":"array","items":{"type":"integer"},"maxItems":1,"default":[1,2]}""", "default must contain at most 1 items.")>]
+[<InlineData("""{"type":"array","items":{"type":"integer","minimum":0},"default":[1,-1]}""", "default[1] must be greater than or equal to 0.")>]
+[<InlineData("""{"type":"object","additionalProperties":false,"properties":{"a":{"type":"integer"}},"default":{"a":1,"b":2}}""", "b is not allowed.")>]
+[<InlineData("""{"type":"object","additionalProperties":false,"required":["a"],"properties":{"a":{"type":"integer"}},"default":{}}""", "a is required.")>]
+[<InlineData("""{"type":"object","additionalProperties":false,"properties":{"a":{"type":"integer"}},"default":{"a":null}}""", "a must be an integer.")>]
+[<InlineData("""{"type":"object","additionalProperties":false,"default":{"x":1}}""", "x is not allowed.")>]
+[<InlineData("""{"type":"object","additionalProperties":false,"default":[]}""", "default must be an object.")>]
+let ``default must match its own schema`` (property: string, reason: string) =
+  generationError (objectSchema (""""v":""" + property) "")
+  |> assertShapeError "$.properties.v.default" reason
+
+[<Fact>]
+let ``defaults inside nested objects are checked`` () =
+  generationError (
+    objectSchema
+      """"s":{"type":"object","additionalProperties":false,"properties":{"n":{"type":"integer","maximum":5,"default":6}}}"""
+      ""
+  )
+  |> assertShapeError "$.properties.s.properties.n.default" "default must be less than or equal to 5."
+
+// Semantic schema hash
+
+let private hashBase =
+  """{"$schema":"https://json-schema.org/draft/2020-12/schema","title":"T","description":"D",
+      "type":"object","additionalProperties":false,"required":["a","b"],
+      "properties":{
+        "a":{"type":"string","minLength":1,"maxLength":5,"pattern":"^x","enum":["x1","x2"],"description":"A"},
+        "b":{"type":["integer","null"],"minimum":1,"maximum":10},
+        "c":{"type":"number","minimum":0.5,"maximum":2},
+        "d":{"type":"array","items":{"type":"string","format":"uuid"},"minItems":1,"maxItems":3},
+        "e":{"type":"string","format":"date","default":"2024-01-01"},
+        "f":{"type":"integer","default":5},
+        "g":{"type":"object","additionalProperties":false,"properties":{"h":{"type":"boolean"}},"default":{"h":true}}}}"""
+
+let private hashOf schema = hashLine (generate schema)
+
+let private replaced (oldValue: string) (newValue: string) =
+  Assert.Contains(oldValue, hashBase)
+  hashBase.Replace(oldValue, newValue)
+
+[<Theory>]
+[<InlineData(""""$schema":"https://json-schema.org/draft/2020-12/schema",""", "")>]
+[<InlineData(""""title":"T",""", """"title":"Other",""")>]
+[<InlineData(""""description":"D",""", "")>]
+[<InlineData(""","description":"A"}""", ""","description":"Another","title":"x"}""")>]
+[<InlineData(""""required":["a","b"]""", """"required":["b","a"]""")>]
+[<InlineData(""""enum":["x1","x2"]""", """"enum":["x2","x1"]""")>]
+[<InlineData(""""type":["integer","null"]""", """"type":["null","integer"]""")>]
+[<InlineData(""""maximum":10}""", """"maximum":10.0}""")>]
+[<InlineData(""""maximum":10}""", """"maximum":1e1}""")>]
+[<InlineData(""""minimum":0.5,""", """"minimum":0.50,""")>]
+[<InlineData(""""maximum":2}""", """"maximum":2.000}""")>]
+[<InlineData(""""default":5}""", """"default":5.0}""")>]
+[<InlineData(""""minItems":1,""", """"minItems":1.0,""")>]
+[<InlineData("""{"h":true}}}}""", """{ "h" : true } } } }""")>]
+[<InlineData(""""type":"object","additionalProperties":false,"required""", """"additionalProperties":false,"type":"object","required""")>]
+let ``schema hash ignores annotations, ordering and number spelling`` (oldValue: string, newValue: string) =
+  Assert.Equal(hashOf hashBase, hashOf (replaced oldValue newValue))
+
+[<Theory>]
+[<InlineData(""""minLength":1,""", """"minLength":2,""")>]
+[<InlineData(""""maxLength":5,""", """"maxLength":6,""")>]
+[<InlineData(""""pattern":"^x",""", """"pattern":"^x1",""")>]
+[<InlineData(""""enum":["x1","x2"]""", """"enum":["x1","x2","x3"]""")>]
+[<InlineData(""""type":["integer","null"]""", "\"type\":\"integer\"")>]
+[<InlineData(""""minimum":1,""", """"minimum":2,""")>]
+[<InlineData(""""maximum":10}""", """"maximum":11}""")>]
+[<InlineData(""""minimum":0.5,""", """"minimum":0.25,""")>]
+[<InlineData(""""type":["integer","null"]""", """"type":["number","null"]""")>]
+[<InlineData(""""minItems":1,""", """"minItems":2,""")>]
+[<InlineData(""""maxItems":3}""", """"maxItems":4}""")>]
+[<InlineData("\"format\":\"uuid\"", "\"format\":\"uri\"")>]
+[<InlineData(""","format":"date",""", ",")>]
+[<InlineData(""""required":["a","b"]""", """"required":["a"]""")>]
+[<InlineData("\"default\":\"2024-01-01\"", "\"default\":\"2024-01-02\"")>]
+[<InlineData(""""default":5}""", """"default":6}""")>]
+[<InlineData(""","default":5}""", "}")>]
+[<InlineData("""{"h":true}}}}""", """{"h":false}}}}""")>]
+[<InlineData(""""f":{""", """"f2":{""")>]
+[<InlineData(""""h":{"type":"boolean"}""", """"h":{"type":["boolean","null"]}""")>]
+let ``schema hash changes with every contract change`` (oldValue: string, newValue: string) =
+  Assert.NotEqual<string>(hashOf hashBase, hashOf (replaced oldValue newValue))

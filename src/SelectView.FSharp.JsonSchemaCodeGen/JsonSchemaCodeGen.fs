@@ -41,7 +41,15 @@ type private SchemaType =
 and private ObjectSchema = {
   Required: Set<string>
   AdditionalProperties: bool
-  Properties: Map<string, SchemaType>
+  Properties: Map<string, Property>
+  Description: string option
+}
+
+and private Property = {
+  Schema: SchemaType
+  Description: string option
+  /// The "default" value, already checked against Schema.
+  Default: JsonElement option
 }
 
 and private ArraySchema = {
@@ -60,7 +68,43 @@ and private StringConstraints = {
   MaxLength: int option
   Pattern: string option
   Enum: string list option
+  Format: StringFormat option
 }
+
+and private StringFormat =
+  | FormatUuid
+  | FormatDateTime
+  | FormatDate
+  | FormatTime
+  | FormatUri
+
+module private StringFormat =
+  let all = [
+    "uuid", FormatUuid
+    "date-time", FormatDateTime
+    "date", FormatDate
+    "time", FormatTime
+    "uri", FormatUri
+  ]
+
+  let keyword format =
+    all |> List.find (snd >> (=) format) |> fst
+
+  let typeName =
+    function
+    | FormatUuid -> "System.Guid"
+    | FormatDateTime -> "System.DateTimeOffset"
+    | FormatDate -> "System.DateOnly"
+    | FormatTime -> "System.TimeOnly"
+    | FormatUri -> "System.Uri"
+
+  let parserName =
+    function
+    | FormatUuid -> "Format.uuid"
+    | FormatDateTime -> "Format.dateTime"
+    | FormatDate -> "Format.date"
+    | FormatTime -> "Format.time"
+    | FormatUri -> "Format.uri"
 
 module private Result =
   type ResultBuilder() =
@@ -132,14 +176,87 @@ module private Json =
     | Some value when value.ValueKind = JsonValueKind.False -> Ok false
     | Some _ -> Error(UnsupportedSchemaShape($"{path}.{name}", "Expected a boolean."))
 
+/// Runs a schema through the JsonContracts runtime, so generation-time checks use the generated parsers' rules.
+module private SchemaValidator =
+  open SelectView.FSharp.JsonSchemaCodeGen.JsonContracts
+
+  module RJson = SelectView.FSharp.JsonSchemaCodeGen.JsonContracts.Json
+
+  let private unitOf parser = RJson.map ignore parser
+
+  let private constrain constraints parser =
+    constraints |> List.choose id |> List.fold (fun parser constrain -> constrain parser) parser
+
+  let rec private parser schema : JsonParser<unit> =
+    match schema with
+    | String constraints ->
+      let raw =
+        RJson.string
+        |> constrain [
+          constraints.MinLength |> Option.map Constraint.minLength
+          constraints.MaxLength |> Option.map Constraint.maxLength
+          constraints.Pattern |> Option.map Constraint.pattern
+          constraints.Enum |> Option.map Constraint.oneOf
+        ]
+
+      match constraints.Format with
+      | None -> unitOf raw
+      | Some FormatUuid -> unitOf (Format.uuid raw)
+      | Some FormatDateTime -> unitOf (Format.dateTime raw)
+      | Some FormatDate -> unitOf (Format.date raw)
+      | Some FormatTime -> unitOf (Format.time raw)
+      | Some FormatUri -> unitOf (Format.uri raw)
+    | Integer bounds ->
+      RJson.int32
+      |> constrain [ bounds.Minimum |> Option.map Constraint.minimum; bounds.Maximum |> Option.map Constraint.maximum ]
+      |> unitOf
+    | Number bounds ->
+      RJson.decimal
+      |> constrain [
+        bounds.Minimum |> Option.map Constraint.decimalMinimum
+        bounds.Maximum |> Option.map Constraint.decimalMaximum
+      ]
+      |> unitOf
+    | Boolean -> unitOf RJson.bool
+    | Array arraySchema ->
+      RJson.array (parser arraySchema.Items)
+      |> constrain [
+        arraySchema.MinItems |> Option.map Constraint.minItems
+        arraySchema.MaxItems |> Option.map Constraint.maxItems
+      ]
+      |> unitOf
+    | Nullable inner -> unitOf (RJson.nullable (parser inner))
+    | Object objectSchema ->
+      let builder = JsonObject.parse
+
+      objectSchema.Properties
+      |> Seq.map (fun pair ->
+        if objectSchema.Required.Contains pair.Key then
+          Field.required pair.Key (parser pair.Value.Schema)
+        else
+          builder.BindReturn(Field.optional pair.Key (parser pair.Value.Schema), ignore))
+      |> Seq.fold
+        (fun fields field -> builder.BindReturn(builder.MergeSources(fields, field), ignore))
+        { Names = []; Parse = fun _ _ -> Ok() }
+      |> builder.Run
+
+  /// Checks a "default" value against the schema of its property.
+  let checkDefault path schema (value: JsonElement) =
+    match (parser schema).Parse "default" value with
+    | Ok() -> Ok()
+    | Error errors ->
+      let messages = errors |> List.map _.Message |> String.concat " "
+      Error(UnsupportedSchemaShape(path, $"default does not match the property schema: {messages}"))
+
 module private SchemaParser =
-  let private commonKeywords = Set.ofList [ "$schema"; "title"; "description"; "type" ]
+  let private commonKeywords =
+    Set.ofList [ "$schema"; "title"; "description"; "type"; "default" ]
 
   // A keyword is accepted only on the type it constrains, so it can never be silently ignored.
   let private keywordsByType =
     Map.ofList [
       "object", Set.ofList [ "properties"; "required"; "additionalProperties" ]
-      "string", Set.ofList [ "enum"; "minLength"; "maxLength"; "pattern" ]
+      "string", Set.ofList [ "enum"; "minLength"; "maxLength"; "pattern"; "format" ]
       "integer", Set.ofList [ "minimum"; "maximum" ]
       "number", Set.ofList [ "minimum"; "maximum" ]
       "boolean", Set.empty
@@ -275,17 +392,70 @@ module private SchemaParser =
       with :? ArgumentException as ex ->
         Error(UnsupportedSchemaShape($"{path}.pattern", $"Invalid regular expression: {ex.Message}"))
 
-  let rec parse path (element: JsonElement) =
+  let private stringFormat path element =
+    Json.stringValue path "format" element
+    |> Result.bind (function
+      | None -> Ok None
+      | Some name ->
+        match StringFormat.all |> List.tryFind (fst >> (=) name) with
+        | Some(_, format) -> Ok(Some format)
+        | None ->
+          let supported = StringFormat.all |> List.map fst |> String.concat ", "
+          Error(UnsupportedSchemaShape($"{path}.format", $"Unsupported format '{name}'. Supported formats: {supported}.")))
+
+  /// A description worth rendering: a non-blank string.
+  let private description path element =
+    Json.stringValue path "description" element
+    |> Result.map (Option.filter (String.IsNullOrWhiteSpace >> not))
+
+  /// allowDefault is true only for object properties, the one place where a value can be missing.
+  let rec private parseSchema path allowDefault (element: JsonElement) =
     if element.ValueKind <> JsonValueKind.Object then
       Error(UnsupportedSchemaShape(path, "Expected a schema object."))
     else
       Result.result {
         do! ensureKnownKeywords element
-        let! schemaType, nullable = schemaTypes path element
-        do! ensureKeywordsApply path schemaType element
-        let! parsed = parseNonNullable path schemaType nullable element
-        return if nullable then Nullable parsed else parsed
+        let! _ = Json.stringValue path "title" element
+        let! _ = description path element
+
+        match Json.tryGetProperty "default" element with
+        | Some _ when not allowDefault ->
+          return!
+            Error(
+              UnsupportedSchemaShape(
+                $"{path}.default",
+                "default is only supported on optional object properties, where it replaces a missing value."
+              )
+            )
+        | _ ->
+          let! schemaType, nullable = schemaTypes path element
+          do! ensureKeywordsApply path schemaType element
+          let! parsed = parseNonNullable path schemaType nullable element
+          return if nullable then Nullable parsed else parsed
       }
+
+  and private parseProperty path required (element: JsonElement) = Result.result {
+    let! schema = parseSchema path true element
+    let! description = description path element
+
+    let! defaultValue =
+      match Json.tryGetProperty "default" element with
+      | None -> Ok None
+      | Some _ when required ->
+        Error(
+          UnsupportedSchemaShape(
+            $"{path}.default",
+            "default is not allowed on a required property: a required property is never missing."
+          )
+        )
+      | Some value -> SchemaValidator.checkDefault $"{path}.default" schema value |> Result.map (fun () -> Some(value.Clone()))
+
+    return {
+      Schema = schema
+      Description = description
+      Default = defaultValue
+    }
+  }
 
   and private parseNonNullable path schemaType nullable element = Result.result {
     match schemaType with
@@ -301,8 +471,8 @@ module private SchemaParser =
           |> Seq.toList
           |> Result.traverse
             (fun state property ->
-              parse $"{path}.properties.{property.Name}" property.Value
-              |> Result.map (fun schema -> Map.add property.Name schema state))
+              parseProperty $"{path}.properties.{property.Name}" (required.Contains property.Name) property.Value
+              |> Result.map (fun parsed -> Map.add property.Name parsed state))
             Map.empty
         | Some _ -> Error(UnsupportedSchemaShape($"{path}.properties", "Expected an object."))
 
@@ -311,11 +481,14 @@ module private SchemaParser =
         return!
           Error(UnsupportedSchemaShape($"{path}.required", $"Required property '{name}' is not defined in properties."))
       | None ->
+        let! description = description path element
+
         return
           Object {
             Required = required
             AdditionalProperties = additionalProperties
             Properties = properties
+            Description = description
           }
 
     | "string" ->
@@ -325,6 +498,7 @@ module private SchemaParser =
       do! ordered path "minLength" "maxLength" minLength maxLength
       let! pattern = Json.stringValue path "pattern" element
       do! validPattern path pattern
+      let! format = stringFormat path element
 
       return
         String {
@@ -332,6 +506,7 @@ module private SchemaParser =
           MaxLength = maxLength
           Pattern = pattern
           Enum = enum
+          Format = format
         }
 
     | "integer" ->
@@ -351,7 +526,7 @@ module private SchemaParser =
     | "array" ->
       let! items =
         match Json.tryGetProperty "items" element with
-        | Some items -> parse $"{path}.items" items
+        | Some items -> parseSchema $"{path}.items" false items
         | None -> Error(UnsupportedSchemaShape($"{path}.items", "Array schemas must define items."))
 
       let! minItems = nonNegative path "minItems" element
@@ -369,7 +544,13 @@ module private SchemaParser =
       return! Error(UnsupportedSchemaShape($"{path}.type", $"Unsupported type '{unsupported}'."))
   }
 
+  let parse element = parseSchema "$" false element
+
 module private Renderer =
+  open SelectView.FSharp.JsonSchemaCodeGen.JsonContracts
+
+  module RJson = SelectView.FSharp.JsonSchemaCodeGen.JsonContracts.Json
+
   let private fsharpKeywords =
     Set.ofList [
       "abstract"
@@ -508,7 +689,7 @@ module private Renderer =
     and propertiesOf path typeName (objectSchema: ObjectSchema) =
       objectSchema.Properties
       |> Seq.toList
-      |> List.collect (fun pair -> below $"{path}.properties.{pair.Key}" typeName pair.Key pair.Value)
+      |> List.collect (fun pair -> below $"{path}.properties.{pair.Key}" typeName pair.Key pair.Value.Schema)
 
     match schema with
     | Object objectSchema -> propertiesOf "$" options.TypeName objectSchema
@@ -531,8 +712,6 @@ module private Renderer =
 
     if objectSchema.AdditionalProperties then
       Error(UnsupportedSchemaShape(path, "Generated object parsers require additionalProperties=false."))
-    elif properties.IsEmpty then
-      Error(UnsupportedSchemaShape(path, "Generated object parsers require at least one property."))
     else
       let propertyIdentifiers =
         properties |> List.map (fun pair -> pair.Key, pascalCase pair.Key)
@@ -629,6 +808,7 @@ module private Renderer =
       match schema with
       | Nullable inner -> $"{typeCode parentTypeName propertyName true inner} option"
       | Object _ -> nestedTypeName parentTypeName propertyName
+      | String { Format = Some format } -> StringFormat.typeName format
       | String _ -> "string"
       | Integer _ -> "int"
       | Number _ -> "decimal"
@@ -668,6 +848,11 @@ module private Renderer =
 
         match constraints.Enum with
         | Some values -> $"""Constraint.oneOf [ {values |> List.map escapeString |> String.concat "; "} ]"""
+        | None -> ()
+
+        // The keywords above check the raw string; the format conversion runs last.
+        match constraints.Format with
+        | Some format -> StringFormat.parserName format
         | None -> ()
       ]
 
@@ -717,14 +902,105 @@ module private Renderer =
 
     | Object _ -> $"{nestedTypeName parentTypeName propertyName}.parser"
 
-  // Missing and null are different in JSON Schema: only a nullable type accepts an explicit null.
-  let private fieldParserCode parentTypeName (required: bool) name schema =
-    match required, schema with
-    | true, _ -> $"Field.required {escapeString name} ({parserCode parentTypeName name schema})"
-    | false, Nullable inner -> $"Field.optionalNullable {escapeString name} ({parserCode parentTypeName name inner})"
-    | false, _ -> $"Field.optional {escapeString name} ({parserCode parentTypeName name schema})"
+  /// A property with a default is never missing, so only nullability can make its type an option.
+  let private isAlwaysPresent (objectSchema: ObjectSchema) name (property: Property) =
+    objectSchema.Required.Contains name || property.Default.IsSome
 
-  let private renderObjectParser typeName (objectSchema: ObjectSchema) =
+  /// Code that can be passed as one function argument.
+  let private argument (code: string) =
+    if
+      code.StartsWith "\"" || code.StartsWith "[" || code.StartsWith "(" || Regex.IsMatch(code, "^[A-Za-z0-9.]+$")
+    then
+      code
+    else
+      $"({code})"
+
+  // Defaults are validated before rendering, so the runtime parsers always succeed here.
+  let private parsed (parser: JsonParser<'T>) json =
+    match parser.Parse "default" json with
+    | Ok value -> value
+    | Error errors -> invalidOp $"Unexpected invalid default: %A{errors}"
+
+  let private parseExactCode typeName (value: string) =
+    $"{typeName}.ParseExact({escapeString value}, \"o\", System.Globalization.CultureInfo.InvariantCulture)"
+
+  /// F# code for the value that the generated parser returns for this JSON value.
+  let rec private valueCode parentTypeName propertyName schema (json: JsonElement) =
+    match schema with
+    | Nullable inner ->
+      if json.ValueKind = JsonValueKind.Null then
+        "None"
+      else
+        $"Some {argument (valueCode parentTypeName propertyName inner json)}"
+    | String constraints ->
+      let value = parsed RJson.string json
+
+      match constraints.Format with
+      | None -> escapeString value
+      | Some FormatUuid -> $"""System.Guid {escapeString ((Guid.Parse value).ToString "D")}"""
+      | Some FormatDateTime ->
+        (parsed (Format.dateTime RJson.string) json).ToString("o", CultureInfo.InvariantCulture)
+        |> parseExactCode "System.DateTimeOffset"
+      | Some FormatDate ->
+        let date = parsed (Format.date RJson.string) json
+        $"System.DateOnly({date.Year}, {date.Month}, {date.Day})"
+      | Some FormatTime ->
+        (parsed (Format.time RJson.string) json).ToString("o", CultureInfo.InvariantCulture)
+        |> parseExactCode "System.TimeOnly"
+      | Some FormatUri -> $"System.Uri {escapeString value}"
+    | Integer _ -> (parsed RJson.int32 json).ToString(CultureInfo.InvariantCulture) |> literal
+    | Number _ -> decimalCode (parsed RJson.decimal json) |> literal
+    | Boolean -> if parsed RJson.bool json then "true" else "false"
+    | Array arraySchema ->
+      json.EnumerateArray()
+      |> Seq.map (valueCode parentTypeName (propertyName + "Item") arraySchema.Items)
+      |> String.concat "; "
+      |> fun items -> if items = "" then "[]" else $"[ {items} ]"
+    | Object objectSchema ->
+      let typeName = nestedTypeName parentTypeName propertyName
+
+      if objectSchema.Properties.IsEmpty then
+        $"{typeName}()"
+      else
+        let fields =
+          objectSchema.Properties
+          |> Seq.map (fun pair ->
+            let fieldValue =
+              match Json.tryGetProperty pair.Key json, pair.Value.Default with
+              | None, Some defaultValue -> valueCode typeName pair.Key pair.Value.Schema defaultValue
+              | None, None -> "None"
+              | Some value, _ ->
+                let code = valueCode typeName pair.Key pair.Value.Schema value
+
+                match pair.Value.Schema with
+                | Nullable _ -> code
+                | _ when isAlwaysPresent objectSchema pair.Key pair.Value -> code
+                | _ -> $"Some {argument code}"
+
+            $"{pascalCase pair.Key} = {fieldValue}")
+          |> String.concat "; "
+
+        // The annotation picks the right record when two records share field names.
+        $"({{ {fields} }} : {typeName})"
+
+  // Missing and null are different in JSON Schema: only a nullable type accepts an explicit null.
+  let private fieldParserCode parentTypeName (required: bool) name (property: Property) =
+    let parser schema = parserCode parentTypeName name schema
+
+    match required, property.Default, property.Schema with
+    | true, _, schema -> $"Field.required {escapeString name} ({parser schema})"
+    | false, Some value, schema ->
+      let defaultCode = valueCode parentTypeName name schema value |> argument
+      $"Field.optionalWithDefault {escapeString name} {defaultCode} ({parser schema})"
+    | false, None, Nullable inner -> $"Field.optionalNullable {escapeString name} ({parser inner})"
+    | false, None, schema -> $"Field.optional {escapeString name} ({parser schema})"
+
+  let private descriptionAttribute (description: string option) =
+    description
+    |> Option.map (fun description -> $"[<System.ComponentModel.Description({escapeString description})>]")
+    |> Option.toList
+
+  let private renderFieldsParser typeName (objectSchema: ObjectSchema) =
     let properties = objectSchema.Properties |> Seq.toList
     let arguments = properties |> List.map (fun pair -> bindingName pair.Key)
 
@@ -752,17 +1028,38 @@ module private Renderer =
   }}
 }}"""
 
+  let private renderObjectParser typeName (objectSchema: ObjectSchema) =
+    if objectSchema.Properties.IsEmpty then
+      $"JsonObject.empty |> Json.map (fun () -> {typeName}())"
+    else
+      renderFieldsParser typeName objectSchema
+
   let private renderRecord typeName schema =
     match schema with
+    | Object objectSchema when objectSchema.Properties.IsEmpty ->
+      // A record needs at least one field, so an empty object is a field-less struct; it serializes as {}.
+      // Its equality is explicit: F# 10 compiles `=` on tuples and records holding a `struct end` value to false.
+      [ "[<Struct; CustomEquality; NoComparison>]" ]
+      @ descriptionAttribute objectSchema.Description
+      @ [
+        $"type {typeName} ="
+        $"  override _.Equals(other: obj) = other :? {typeName}"
+        "  override _.GetHashCode() = 0"
+      ]
+      |> String.concat "\n"
     | Object objectSchema ->
       let fields =
         objectSchema.Properties
-        |> Seq.map (fun pair ->
-          let required = objectSchema.Required.Contains(pair.Key)
-          $"  {pascalCase pair.Key}: {typeCode typeName pair.Key required pair.Value}")
+        |> Seq.collect (fun pair ->
+          let fieldType =
+            typeCode typeName pair.Key (isAlwaysPresent objectSchema pair.Key pair.Value) pair.Value.Schema
+
+          descriptionAttribute pair.Value.Description @ [ $"{pascalCase pair.Key}: {fieldType}" ]
+          |> List.map (fun line -> "  " + line))
         |> String.concat "\n"
 
-      $"[<CLIMutable>]\ntype {typeName} = {{\n{fields}\n}}"
+      [ "[<CLIMutable>]" ] @ descriptionAttribute objectSchema.Description @ [ $"type {typeName} = {{\n{fields}\n}}" ]
+      |> String.concat "\n"
     | _ -> $"""type {typeName} = {typeCode typeName "" true schema}"""
 
   let private renderNestedObject typeName objectSchema =
@@ -810,51 +1107,86 @@ open SelectView.FSharp.JsonSchemaCodeGen.JsonContracts
 {body}
 """
 
-/// Turns a JSON Schema document into F# source code.
-module JsonSchemaCodeGen =
-  let rec private canonicalize (node: JsonNode) : JsonNode =
-    match node with
-    | :? JsonObject as obj ->
-      let canonical = JsonObject()
+/// The schema hash: SHA-256 of a canonical form of the parsed schema (in the spirit of Avro's Parsing
+/// Canonical Form). It keeps only what the generated parser checks, so annotations (title, description, $schema),
+/// whitespace, key order, the order of required, enum and type, and number spelling (1, 1.0, 1e0) do not change it.
+module private SchemaHash =
+  let private node (pairs: (string * JsonNode | null) list) : JsonNode =
+    JsonObject(pairs |> List.sortBy fst |> List.map KeyValuePair) :> JsonNode
 
-      obj
-      |> Seq.sortBy (fun pair -> pair.Key)
-      |> Seq.iter (fun pair ->
-        let value =
-          match pair.Value with
-          | Null -> null
-          | NonNull value -> canonicalize value
+  let private array (items: (JsonNode | null) seq) : JsonNode = JsonArray(Seq.toArray items) :> JsonNode
 
-        canonical[pair.Key] <- value)
+  let private string (value: string) : JsonNode | null = JsonValue.Create value
+  let private bool (value: bool) : JsonNode | null = JsonValue.Create value
+  let private int (value: int) : JsonNode | null = JsonValue.Create value
 
-      canonical :> JsonNode
-    | :? JsonArray as arr ->
-      arr
-      |> Seq.map (function
-        | Null -> null
-        | NonNull value -> canonicalize value)
-      |> Seq.toArray
-      |> JsonArray
-      :> JsonNode
-    | :? JsonValue as value -> value.DeepClone()
-    | _ -> invalidOp $"Unsupported JSON node '{node.GetType().FullName}'."
+  // decimal keeps trailing zeros (1.0M); writing it without them makes 1, 1.0 and 1e0 equal.
+  let private decimal (value: decimal) : JsonNode | null =
+    let text = value.ToString("0.############################", CultureInfo.InvariantCulture)
+    JsonValue.Create(Decimal.Parse(text, CultureInfo.InvariantCulture))
 
-  let private canonicalJson (schemaJson: string) =
-    match JsonNode.Parse(schemaJson) with
-    | Null -> invalidOp "Schema JSON is empty."
-    | NonNull node -> (canonicalize node).ToJsonString(JsonSerializerOptions(WriteIndented = false))
+  let private optional name toNode value =
+    value |> Option.map (fun value -> name, toNode value) |> Option.toList
 
-  let private schemaHash (schemaJson: string) =
-    use sha = SHA256.Create()
-    let bytes = Encoding.UTF8.GetBytes(canonicalJson schemaJson)
+  // Defaults are validated, so every number fits in a decimal.
+  let rec private value (json: JsonElement) : JsonNode | null =
+    match json.ValueKind with
+    | JsonValueKind.Object -> node [ for property in json.EnumerateObject() -> property.Name, value property.Value ]
+    | JsonValueKind.Array -> array [ for item in json.EnumerateArray() -> value item ]
+    | JsonValueKind.Number -> decimal (json.GetDecimal())
+    | JsonValueKind.Null -> null
+    | _ -> JsonValue.Create json
 
-    let hash =
-      sha.ComputeHash(bytes)
-      |> Convert.ToHexString
-      |> fun value -> value.ToLowerInvariant()
+  let rec private schemaNode nullable schema : JsonNode =
+    let typed name pairs =
+      node ([ "type", string name; "nullable", bool nullable ] @ pairs)
 
+    match schema with
+    | Nullable inner -> schemaNode true inner
+    | String constraints ->
+      typed "string" [
+        yield! optional "minLength" int constraints.MinLength
+        yield! optional "maxLength" int constraints.MaxLength
+        yield! optional "pattern" string constraints.Pattern
+        yield! optional "enum" (List.distinct >> List.sort >> List.map string >> array) constraints.Enum
+        yield! optional "format" (StringFormat.keyword >> string) constraints.Format
+      ]
+    | Integer bounds ->
+      typed "integer" [
+        yield! optional "minimum" int bounds.Minimum
+        yield! optional "maximum" int bounds.Maximum
+      ]
+    | Number bounds ->
+      typed "number" [
+        yield! optional "minimum" decimal bounds.Minimum
+        yield! optional "maximum" decimal bounds.Maximum
+      ]
+    | Boolean -> typed "boolean" []
+    | Array arraySchema ->
+      typed "array" [
+        "items", schemaNode false arraySchema.Items
+        yield! optional "minItems" int arraySchema.MinItems
+        yield! optional "maxItems" int arraySchema.MaxItems
+      ]
+    | Object objectSchema ->
+      typed "object" [
+        "additionalProperties", bool objectSchema.AdditionalProperties
+        "required", array (objectSchema.Required |> Seq.map string)
+        "properties",
+        node [
+          for pair in objectSchema.Properties ->
+            pair.Key,
+            node [ "schema", schemaNode false pair.Value.Schema; yield! optional "default" value pair.Value.Default ]
+        ]
+      ]
+
+  let compute schema =
+    let canonical = (schemaNode false schema).ToJsonString()
+    let hash = SHA256.HashData(Encoding.UTF8.GetBytes canonical) |> Convert.ToHexStringLower
     $"sha256:{hash}"
 
+/// Turns a JSON Schema document into F# source code.
+module JsonSchemaCodeGen =
   /// Generates F# records, parsers and a JsonContract from a JSON Schema document.
   /// Fails on any keyword or shape that the generator does not support.
   let generate options (schemaJson: string) =
@@ -862,9 +1194,9 @@ module JsonSchemaCodeGen =
       use document = JsonDocument.Parse(schemaJson)
 
       Result.result {
-        let! schema = SchemaParser.parse "$" document.RootElement
+        let! schema = SchemaParser.parse document.RootElement
         do! Renderer.validate options schema
-        return Renderer.render options (schemaHash schemaJson) schema
+        return Renderer.render options (SchemaHash.compute schema) schema
       }
     with
     | :? JsonException as ex -> Error(InvalidSchema ex.Message)

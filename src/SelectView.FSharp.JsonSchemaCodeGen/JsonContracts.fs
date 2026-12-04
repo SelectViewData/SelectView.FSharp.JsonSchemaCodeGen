@@ -1,6 +1,7 @@
 namespace SelectView.FSharp.JsonSchemaCodeGen
 
 open System
+open System.Globalization
 open System.Text.Json
 open System.Text.RegularExpressions
 
@@ -25,6 +26,7 @@ module JsonContracts =
     | MaxItems
     | Pattern
     | EnumValue
+    | InvalidFormat
     | MalformedJson
 
   /// One validation failure. Path is a JSON path such as "$.settings.batchSize" or "$.items[2]".
@@ -107,6 +109,10 @@ module JsonContracts =
     let enumValue path =
       let name = fieldName path
       create path JsonContractErrorCode.EnumValue $"{name} has an unsupported value."
+
+    let invalidFormat path expected =
+      let name = fieldName path
+      create path JsonContractErrorCode.InvalidFormat $"{name} must be {expected}."
 
   module private Path =
     let property parent name =
@@ -210,6 +216,10 @@ module JsonContracts =
             Ok None
           else
             parser.Parse path json |> Result.map Some
+    }
+
+    let map (mapping: 'T -> 'U) (parser: JsonParser<'T>) : JsonParser<'U> = {
+      Parse = fun path json -> parser.Parse path json |> Result.map mapping
     }
 
   /// Constraints that narrow a parser. Each one runs only when the parser before it succeeds.
@@ -342,6 +352,137 @@ module JsonContracts =
               Ok values)
     }
 
+  module private Rfc3339 =
+    let private regex (pattern: string) =
+      Regex($"^{pattern}\\z", RegexOptions.CultureInvariant ||| RegexOptions.Compiled)
+
+    let private fullDate = "(?<year>[0-9]{4})-(?<month>[0-9]{2})-(?<day>[0-9]{2})"
+    let private partialTime = "(?<hour>[0-9]{2}):(?<minute>[0-9]{2}):(?<second>[0-9]{2})(?:\\.(?<fraction>[0-9]+))?"
+    let private timeOffset = "(?:[Zz]|(?<sign>[+-])(?<offsetHour>[0-9]{2}):(?<offsetMinute>[0-9]{2}))"
+
+    let private dateRegex = regex fullDate
+    let private timeRegex = regex (partialTime + timeOffset)
+    let private dateTimeRegex = regex (fullDate + "[Tt]" + partialTime + timeOffset)
+
+    let private number (m: Match) (name: string) =
+      Int32.Parse(m.Groups[name].Value, CultureInfo.InvariantCulture)
+
+    let private date (m: Match) =
+      let year, month, day = number m "year", number m "month", number m "day"
+
+      if year >= 1 && month >= 1 && month <= 12 && day >= 1 && day <= DateTime.DaysInMonth(year, month) then
+        Some(DateOnly(year, month, day))
+      else
+        None
+
+    // Digits after the seventh are below the 100 ns tick resolution of .NET and are truncated.
+    let private time (m: Match) =
+      let hour, minute, second = number m "hour", number m "minute", number m "second"
+      let fraction = m.Groups["fraction"].Value
+
+      if hour <= 23 && minute <= 59 && second <= 59 then
+        let ticks =
+          if fraction = "" then 0L else Int64.Parse((fraction + "000000").Substring(0, 7), CultureInfo.InvariantCulture)
+
+        Some(TimeOnly(TimeSpan(hour, minute, second).Ticks + ticks))
+      else
+        None
+
+    // DateTimeOffset holds offsets up to ±14:00, the range of real time zones.
+    let private offset (m: Match) =
+      if m.Groups["sign"].Success then
+        let hours, minutes = number m "offsetHour", number m "offsetMinute"
+        let offset = TimeSpan(hours, minutes, 0)
+
+        if minutes <= 59 && offset <= TimeSpan.FromHours 14.0 then
+          Some(if m.Groups["sign"].Value = "-" then offset.Negate() else offset)
+        else
+          None
+      else
+        Some TimeSpan.Zero
+
+    let parseDate value =
+      let m = dateRegex.Match value
+      if m.Success then date m else None
+
+    /// RFC 3339 full-time, limited to a zero offset (Z, +00:00 or -00:00): a TimeOnly has no offset to keep.
+    let parseTime value =
+      let m = timeRegex.Match value
+
+      if m.Success then
+        match time m, offset m with
+        | Some time, Some offset when offset = TimeSpan.Zero -> Some time
+        | _ -> None
+      else
+        None
+
+    let parseDateTime value =
+      let m = dateTimeRegex.Match value
+
+      if m.Success then
+        match date m, time m, offset m with
+        | Some date, Some time, Some offset ->
+          try
+            Some(DateTimeOffset(date.ToDateTime time, offset))
+          with :? ArgumentOutOfRangeException ->
+            None
+        | _ -> None
+      else
+        None
+
+  /// Converters from a validated JSON string to a .NET type, for the JSON Schema "format" keyword.
+  /// String constraints (minLength, pattern, enum, ...) go before them, so they check the raw string.
+  module Format =
+    let private convert expected (tryParse: string -> 'T option) (parser: JsonParser<string>) : JsonParser<'T> = {
+      Parse =
+        fun path json ->
+          parser.Parse path json
+          |> Result.bind (fun value ->
+            match tryParse value with
+            | Some converted -> Ok converted
+            | None -> Error [ Error.invalidFormat path expected ])
+    }
+
+    let private uuidRegex =
+      Regex("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\z", RegexOptions.Compiled)
+
+    // RFC 3986: a scheme, then only unreserved, reserved and valid percent-encoded characters.
+    let private uriRegex =
+      Regex(
+        "^(?<scheme>[A-Za-z][A-Za-z0-9+.-]*):(?:[A-Za-z0-9\\-._~:/?#\\[\\]@!$&'()*+,;=]|%[0-9A-Fa-f]{2})*\\z",
+        RegexOptions.Compiled
+      )
+
+    /// "uuid": 8-4-4-4-12 hexadecimal digits (RFC 9562), no braces or whitespace.
+    let uuid parser =
+      convert "a UUID (8-4-4-4-12 hexadecimal digits)" (fun value ->
+        if uuidRegex.IsMatch value then Some(Guid.Parse value) else None) parser
+
+    /// "date-time": RFC 3339 date-time with a time zone offset.
+    let dateTime parser =
+      convert "an RFC 3339 date-time with a time zone offset" Rfc3339.parseDateTime parser
+
+    /// "date": RFC 3339 full-date (YYYY-MM-DD).
+    let date parser =
+      convert "an RFC 3339 date (YYYY-MM-DD)" Rfc3339.parseDate parser
+
+    /// "time": RFC 3339 full-time in UTC (HH:MM:SS[.frac] followed by Z, +00:00 or -00:00).
+    let time parser =
+      convert "an RFC 3339 time in UTC (HH:MM:SS[.frac]Z)" Rfc3339.parseTime parser
+
+    /// "uri": an absolute RFC 3986 URI with a scheme.
+    let uri parser =
+      convert "an absolute URI" (fun value ->
+        let m = uriRegex.Match value
+
+        // The scheme check rejects strings that Uri reads as implicit file paths, such as "C:/x".
+        match m.Success, Uri.TryCreate(value, UriKind.Absolute) with
+        | true, (true, NonNull uri) when
+          String.Equals(uri.Scheme, m.Groups["scheme"].Value, StringComparison.OrdinalIgnoreCase)
+          ->
+          Some uri
+        | _ -> None) parser
+
   /// Object property parsers.
   module Field =
     let private tryGetProperty (name: string) (json: JsonElement) =
@@ -471,6 +612,9 @@ module JsonContracts =
         }
 
     let parse = JsonObjectParserBuilder()
+
+    /// An object with no properties: {}. Every property is reported as UnknownProperty.
+    let empty: JsonParser<unit> = parse.Run { Names = []; Parse = fun _ _ -> Ok() }
 
   /// Create and run contracts.
   module JsonContract =
