@@ -1,7 +1,7 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <PackageId>SelectView.FSharp.JsonSchemaCodeGen</PackageId>
-    <Version>0.1.0</Version>
+    <Version>0.2.0</Version>
     <Authors>SelectView</Authors>
     <Copyright>Copyright (c) SelectView</Copyright>
     <Description>Generate typed F# records and validating System.Text.Json parsers from JSON Schema files at build time. Includes the JsonContracts runtime, an MSBuild integration and a generator API.</Description>
