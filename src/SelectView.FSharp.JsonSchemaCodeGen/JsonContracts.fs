@@ -45,9 +45,13 @@ module JsonContracts =
     Parse: string -> JsonElement -> Result<'T, JsonContractError list>
   }
 
-  /// A parser together with the hash of the JSON Schema it was generated from.
+  /// A parser together with the JSON Schema it was generated from.
   type JsonContract<'T> = {
+    /// SHA-256 of the canonical form of the schema: annotations and formatting do not change it.
     SchemaHash: string
+    /// The schema text, annotations included, with line endings normalized to LF. Empty for a contract
+    /// written by hand without a schema file: JsonContract.create schemaHash schemaJson parser.
+    SchemaJson: string
     Parser: JsonParser<'T>
   }
 
@@ -300,7 +304,7 @@ module JsonContracts =
     }
 
     let pattern pattern (parser: JsonParser<string>) : JsonParser<string> =
-      let regex = Regex(pattern, RegexOptions.Compiled, TimeSpan.FromMilliseconds 100.0)
+      let regex = Regex(pattern, RegexOptions.CultureInvariant ||| RegexOptions.Compiled, TimeSpan.FromMilliseconds 100.0)
 
       {
         Parse =
@@ -618,15 +622,29 @@ module JsonContracts =
 
   /// Create and run contracts.
   module JsonContract =
-    let create schemaHash parser : JsonContract<'T> = {
+    let create schemaHash schemaJson parser : JsonContract<'T> = {
       SchemaHash = schemaHash
+      SchemaJson = schemaJson
       Parser = parser
     }
 
-    let parse (contract: JsonContract<'T>) (json: JsonElement) : Result<'T, JsonContractError list> =
-      contract.Parser.Parse "$" json
+    /// The contract of an object with no properties: {}.
+    let emptyObject: JsonContract<unit> =
+      create
+        "sha256:aec5aa95c7dd7ffbcf71761796d5df3fb15934574006c8b8d068ba0730393fb6"
+        """{"type":"object","additionalProperties":false}"""
+        JsonObject.empty
 
-    /// Parses JSON text. Text that is not well-formed JSON gives one MalformedJson error at "$".
+    /// Parses a JsonElement. A string or property name with an invalid UTF-16 escape (a lone surrogate
+    /// such as "\uD800") gives one MalformedJson error at "$".
+    let parse (contract: JsonContract<'T>) (json: JsonElement) : Result<'T, JsonContractError list> =
+      try
+        contract.Parser.Parse "$" json
+      with :? InvalidOperationException as ex when not (ex :? ObjectDisposedException) ->
+        Error [ Error.create "$" JsonContractErrorCode.MalformedJson $"Malformed JSON: {ex.Message}" ]
+
+    /// Parses JSON text. Text that is not well-formed JSON, or holds a lone surrogate escape, gives one
+    /// MalformedJson error at "$".
     let parseString (contract: JsonContract<'T>) (json: string) : Result<'T, JsonContractError list> =
       try
         use document = JsonDocument.Parse json

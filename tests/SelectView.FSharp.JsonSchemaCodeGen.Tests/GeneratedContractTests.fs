@@ -34,6 +34,9 @@ let private withProperties (properties: string) =
 [<InlineData("orders.schema.json", "Orders.g.fs", "Orders")>]
 [<InlineData("catalog-item.schema.json", "CatalogItem.g.fs", "CatalogItem")>]
 [<InlineData("marker.schema.json", "Marker.g.fs", "Marker")>]
+[<InlineData("nullable-root.schema.json", "NullableRoot.g.fs", "NullableRoot")>]
+[<InlineData("scalar-string.schema.json", "ScalarString.g.fs", "ScalarString")>]
+[<InlineData("scalar-integer.schema.json", "ScalarInteger.g.fs", "ScalarInteger")>]
 let ``checked-in generated source matches the schema`` (schemaFile: string, sourceFile: string, typeName: string) =
   let file name = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Contracts", name))
 

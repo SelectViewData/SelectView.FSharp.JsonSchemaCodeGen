@@ -64,6 +64,8 @@ type JobParameters = {
 module JobParameters =
   let schemaHash = "sha256:2caadc396ea6739aa62546e4b704eff301a11d700c2689934a48808e1ac3c947"
 
+  let schemaJson = "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"title\": \"Job parameters\",\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"required\": [\"companyId\", \"mode\", \"notifyEmail\", \"settings\"],\n  \"properties\": {\n    \"companyId\": { \"type\": \"string\", \"minLength\": 1, \"maxLength\": 20, \"pattern\": \"^[A-Z0-9-]+$\" },\n    \"mode\": { \"type\": \"string\", \"enum\": [\"full\", \"incremental\"] },\n    \"limit\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 500 },\n    \"threshold\": { \"type\": [\"number\", \"null\"], \"minimum\": 0, \"maximum\": 1.5 },\n    \"dryRun\": { \"type\": \"boolean\" },\n    \"notifyEmail\": { \"type\": [\"string\", \"null\"] },\n    \"tags\": { \"type\": \"array\", \"items\": { \"type\": \"string\", \"minLength\": 1 }, \"maxItems\": 5 },\n    \"settings\": {\n      \"type\": \"object\",\n      \"additionalProperties\": false,\n      \"required\": [\"batch-size\"],\n      \"properties\": {\n        \"batch-size\": { \"type\": \"integer\", \"minimum\": 1 },\n        \"notify_email\": { \"type\": [\"string\", \"null\"] }\n      }\n    },\n    \"targets\": {\n      \"type\": \"array\",\n      \"minItems\": 1,\n      \"items\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\"id\"],\n        \"properties\": {\n          \"id\": { \"type\": \"integer\" },\n          \"label\": { \"type\": \"string\" }\n        }\n      }\n    }\n  }\n}\n"
+
   let parser =
     JsonObject.parse {
       let! companyId =
@@ -107,4 +109,4 @@ module JobParameters =
     }
 
   let contract =
-    JsonContract.create schemaHash parser
+    JsonContract.create schemaHash schemaJson parser

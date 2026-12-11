@@ -9,6 +9,8 @@ generates an F# file from it with:
 - a parser that checks the JSON against the schema **and** builds the record
   in the same pass,
 - a `schemaHash` that changes when the contract changes, and only then,
+- a `schemaJson` with the schema text as written (line endings normalized to
+  LF),
 - a `contract` value you pass to `JsonContract.parseString` (JSON text) or
   `JsonContract.parse` (a `JsonElement`).
 
@@ -65,7 +67,7 @@ The package contains:
 | `JsonContracts` runtime | `lib/net11.0` | Parsers, constraints, `JsonObject.parse` and `JsonContract`. Generated code depends on it. |
 | MSBuild targets | `build/`, `buildTransitive/` | Run the generator before `CoreCompile` for each `JsonSchemaContract` item. |
 | Generator CLI | `tools/` | A small console app that the targets run with `dotnet`. |
-| Generator API | `lib/net11.0` | `JsonSchemaCodeGen.generate`, for tests and your own tooling. |
+| Generator API | `lib/net11.0` | `JsonSchemaCodeGen.generate`, for tests and your own tooling; `compileValidator` and `computeSchemaHash` for schemas known only at run time. |
 
 ## Quick start
 
@@ -157,6 +159,8 @@ type SyncJobParameters = {
 module SyncJobParameters =
   let schemaHash = "sha256:c42fab3f311a8d5c80b11fd1b30b9e9bd0b4f6f12fa0bc28f787bee23c5de69e"
 
+  let schemaJson = "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n ... }\n"
+
   let parser =
     JsonObject.parse {
       let! companyId =
@@ -184,7 +188,7 @@ module SyncJobParameters =
     }
 
   let contract =
-    JsonContract.create schemaHash parser
+    JsonContract.create schemaHash schemaJson parser
 ```
 
 Commit this file next to the schema. It keeps IDEs happy before the first
@@ -282,7 +286,10 @@ order, with numbers written one way.
 
 Store it next to persisted payloads, or log it, when you need to know which
 contract a document was checked against. The contract exposes it as
-`contract.SchemaHash`.
+`contract.SchemaHash`, and the schema text, annotations included, as
+`contract.SchemaJson` (for example, to publish the schema next to an API).
+`SchemaJson` has its line endings normalized to LF, so the generated file is
+the same on every OS.
 
 ## Supported JSON Schema
 
@@ -450,6 +457,9 @@ as `{}`. The equality is written out because F# compiles `=` on tuples and
 records that hold a plain `struct end` value to `false`.
 `JsonObject.empty` accepts only an object: a property gives
 `UnknownProperty`, another JSON kind gives `ExpectedObject`.
+`JsonContract.emptyObject` is a ready-made `JsonContract<unit>` for
+`{"type":"object","additionalProperties":false}`, with the same hash that the
+generator gives that schema.
 
 ### Root schemas that are not objects
 
@@ -627,6 +637,49 @@ match JsonSchemaCodeGen.generate options (File.ReadAllText "Contracts/sync-job.s
 | `"default": 1` on a required property | `$.properties.limit.default` | `default is not allowed on a required property: a required property is never missing.` |
 | `"minimum": 1, "default": 0` | `$.properties.limit.default` | `default does not match the property schema: default must be greater than or equal to 1.` |
 
+### Validate at run time
+
+When a schema is known only at run time (stored in a database, sent by a
+client), compile it into a `JsonContract<unit>` instead of generating code:
+
+```fsharp
+match JsonSchemaCodeGen.compileValidator schemaJson with
+| Ok validator -> JsonContract.parseString validator json // Ok () or Error [ ... ]
+| Error error -> eprintfn "%s" (GeneratorError.message error)
+```
+
+The validator uses the same runtime combinators as generated parsers, so it
+accepts and rejects the same documents with the same errors, in the same
+order. It supports the same schema subset and fails with the same
+`GeneratorError`. Since no code is generated, it also accepts what the
+generator rejects for F# reasons only: property names that are not valid F#
+identifiers, property names that give the same F# identifier, and nested
+objects that give the same type name. Error paths join property names with
+`.` as written, so a name that contains `.` or is empty gives an ambiguous
+path such as `$.a.b` or `$.`. Compile a schema once and reuse the validator:
+compiling builds the regular expressions.
+
+The validator and the generated parser agree only when they come from the
+same package version: use one version of the package in the project that
+generates code and in the service that validates at run time. Each `pattern`
+match has a 100 ms timeout, measured in wall-clock time, and a match that
+times out is reported as a `Pattern` error, so on a heavily loaded machine a
+slow pattern can fail where it passes elsewhere.
+
+`JsonSchemaCodeGen.computeSchemaHash schemaJson` returns the `schemaHash`
+that the generator would emit, for example to check that a stored payload
+was validated against the current contract. It rejects the same schemas as
+`compileValidator`.
+
+`compileValidator`, `computeSchemaHash` and `generate` never throw: schema
+text with duplicate keys gives `InvalidSchema`, and a lone surrogate escape
+such as `"\uD800"` in a value the generator decodes gives
+`UnsupportedSchemaShape` at `$`. One in an ignored annotation such as
+`$schema`, or in a skipped field, is never decoded and does not fail.
+`JsonContract.parse` and `JsonContract.parseString` return one
+`MalformedJson` error at `$` for a payload with a lone surrogate escape in a
+string or a property name.
+
 ## Keep the generated file in sync
 
 The build regenerates the file, so a local build always matches the schema.
@@ -706,7 +759,8 @@ let pageParser =
     return { Offset = offset; Limit = limit; Sort = sort }
   }
 
-let pageContract = JsonContract.create "page-v1" pageParser
+// No schema file here, so the schema text is empty.
+let pageContract = JsonContract.create "page-v1" "" pageParser
 ```
 
 | Module | Functions |
@@ -716,7 +770,7 @@ let pageContract = JsonContract.create "page-v1" pageParser
 | `Format` | `uuid`, `dateTime`, `date`, `time`, `uri` (each turns a `JsonParser<string>` into a parser of the .NET type) |
 | `Field` | `required`, `optional`, `optionalNullable`, `optionalWithDefault` |
 | `JsonObject` | `parse { let! ... and! ... return ... }`, `empty` (an object with no properties) |
-| `JsonContract` | `create`, `parse`, `parseString` |
+| `JsonContract` | `create`, `emptyObject`, `parse`, `parseString` |
 
 The `Field` functions follow JSON Schema: a missing property and a `null`
 value are different things.

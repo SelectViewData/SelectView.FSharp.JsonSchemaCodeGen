@@ -84,8 +84,10 @@ type Orders = OrdersItem list
 module Orders =
   let schemaHash = "sha256:684cb024c4295353ce88f038ef6588b8a441fcba7b308f133d9aa2773d5d19dc"
 
+  let schemaJson = "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"title\": \"Orders: a root array of objects\",\n  \"type\": \"array\",\n  \"minItems\": 1,\n  \"items\": {\n    \"type\": \"object\",\n    \"additionalProperties\": false,\n    \"required\": [\"id\", \"status\", \"customer\"],\n    \"properties\": {\n      \"id\": { \"type\": \"integer\", \"minimum\": -10, \"maximum\": 1000000 },\n      \"status\": { \"type\": [\"string\", \"null\"], \"enum\": [\"open\", \"closed\", null] },\n      \"code\": { \"type\": \"string\", \"enum\": [\"A1\", \"B22\", \"C333\"], \"pattern\": \"^[A-Z][0-9]+$\", \"maxLength\": 3 },\n      \"customer\": {\n        \"type\": \"object\",\n        \"additionalProperties\": false,\n        \"required\": [\"name\"],\n        \"properties\": {\n          \"name\": { \"type\": \"string\", \"minLength\": 1 }\n        }\n      },\n      \"lineGroups\": {\n        \"type\": \"array\",\n        \"items\": {\n          \"type\": \"array\",\n          \"items\": {\n            \"type\": \"object\",\n            \"additionalProperties\": false,\n            \"required\": [\"sku\"],\n            \"properties\": {\n              \"sku\": { \"type\": \"string\" },\n              \"discount\": { \"type\": [\"number\", \"null\"], \"minimum\": -0.5, \"maximum\": 0 }\n            }\n          }\n        }\n      }\n    }\n  }\n}\n"
+
   let parser =
     Json.array (OrdersItem.parser) |> Constraint.minItems 1
 
   let contract =
-    JsonContract.create schemaHash parser
+    JsonContract.create schemaHash schemaJson parser

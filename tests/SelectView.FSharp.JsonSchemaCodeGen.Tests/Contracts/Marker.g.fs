@@ -15,8 +15,10 @@ type Marker =
 module Marker =
   let schemaHash = "sha256:aec5aa95c7dd7ffbcf71761796d5df3fb15934574006c8b8d068ba0730393fb6"
 
+  let schemaJson = "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"description\": \"A message with no payload.\",\n  \"type\": \"object\",\n  \"additionalProperties\": false\n}\n"
+
   let parser =
     JsonObject.empty |> Json.map (fun () -> Marker())
 
   let contract =
-    JsonContract.create schemaHash parser
+    JsonContract.create schemaHash schemaJson parser

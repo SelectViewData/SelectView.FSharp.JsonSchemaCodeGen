@@ -93,6 +93,8 @@ type CatalogItem = {
 module CatalogItem =
   let schemaHash = "sha256:a824a9d13cc29cd235e9e148990b8fcc095b8b938f2f9915849faf7c5150dbda"
 
+  let schemaJson = "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"title\": \"Catalog item\",\n  \"description\": \"An item in the \\\"catalog\\\".\",\n  \"type\": \"object\",\n  \"additionalProperties\": false,\n  \"required\": [\"id\", \"createdAt\", \"marker\"],\n  \"properties\": {\n    \"id\": { \"type\": \"string\", \"format\": \"uuid\", \"description\": \"Item id.\" },\n    \"legacyId\": { \"type\": \"string\", \"format\": \"uuid\", \"pattern\": \"^[0-9a-f-]+$\", \"description\": \"Lower-case UUID.\" },\n    \"createdAt\": { \"type\": \"string\", \"format\": \"date-time\" },\n    \"releaseDate\": { \"type\": \"string\", \"format\": \"date\", \"default\": \"2024-02-29\" },\n    \"opensAt\": { \"type\": \"string\", \"format\": \"time\", \"default\": \"09:30:00Z\" },\n    \"homepage\": { \"type\": [\"string\", \"null\"], \"format\": \"uri\", \"maxLength\": 40, \"default\": null },\n    \"limit\": { \"type\": \"integer\", \"minimum\": 1, \"maximum\": 500, \"default\": 50 },\n    \"offset\": { \"type\": \"integer\", \"default\": -1 },\n    \"ratio\": { \"type\": \"number\", \"default\": 0.25 },\n    \"enabled\": { \"type\": \"boolean\", \"default\": true },\n    \"label\": { \"type\": [\"string\", \"null\"], \"default\": \"abc\" },\n    \"tags\": { \"type\": \"array\", \"items\": { \"type\": \"string\" }, \"default\": [\"a\", \"b\"] },\n    \"marker\": { \"type\": \"object\", \"additionalProperties\": false, \"description\": \"Marks the item.\" },\n    \"flags\": {\n      \"type\": \"array\",\n      \"items\": { \"type\": \"object\", \"additionalProperties\": false, \"properties\": {} }\n    },\n    \"settings\": {\n      \"type\": \"object\",\n      \"description\": \"Display settings.\",\n      \"additionalProperties\": false,\n      \"required\": [\"size\"],\n      \"properties\": {\n        \"size\": { \"type\": \"integer\", \"minimum\": 1 },\n        \"mode\": { \"type\": \"string\", \"enum\": [\"compact\", \"full\"], \"default\": \"compact\" },\n        \"note\": { \"type\": \"string\" },\n        \"marker\": { \"type\": \"object\", \"additionalProperties\": false, \"default\": {} }\n      },\n      \"default\": { \"size\": 3 }\n    }\n  }\n}\n"
+
   let parser =
     JsonObject.parse {
       let! createdAt =
@@ -160,4 +162,4 @@ module CatalogItem =
     }
 
   let contract =
-    JsonContract.create schemaHash parser
+    JsonContract.create schemaHash schemaJson parser

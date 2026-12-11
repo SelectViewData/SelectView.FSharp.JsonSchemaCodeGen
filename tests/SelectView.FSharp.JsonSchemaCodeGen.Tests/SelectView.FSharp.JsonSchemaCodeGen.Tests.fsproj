@@ -24,6 +24,18 @@
                         OutputPath="Contracts/Marker.g.fs"
                         Namespace="SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts"
                         TypeName="Marker" />
+    <JsonSchemaContract Include="Contracts/nullable-root.schema.json"
+                        OutputPath="Contracts/NullableRoot.g.fs"
+                        Namespace="SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts"
+                        TypeName="NullableRoot" />
+    <JsonSchemaContract Include="Contracts/scalar-string.schema.json"
+                        OutputPath="Contracts/ScalarString.g.fs"
+                        Namespace="SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts"
+                        TypeName="ScalarString" />
+    <JsonSchemaContract Include="Contracts/scalar-integer.schema.json"
+                        OutputPath="Contracts/ScalarInteger.g.fs"
+                        Namespace="SelectView.FSharp.JsonSchemaCodeGen.Tests.Contracts"
+                        TypeName="ScalarInteger" />
     <None Include="Contracts/*.schema.json;Contracts/*.g.fs" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
   <ItemGroup>
@@ -31,9 +43,13 @@
     <Compile Include="Contracts/Orders.g.fs" />
     <Compile Include="Contracts/CatalogItem.g.fs" />
     <Compile Include="Contracts/Marker.g.fs" />
+    <Compile Include="Contracts/NullableRoot.g.fs" />
+    <Compile Include="Contracts/ScalarString.g.fs" />
+    <Compile Include="Contracts/ScalarInteger.g.fs" />
     <Compile Include="JsonContractsTests.fs" />
     <Compile Include="GeneratorTests.fs" />
     <Compile Include="GeneratedContractTests.fs" />
+    <Compile Include="RuntimeValidatorTests.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/SelectView.FSharp.JsonSchemaCodeGen/SelectView.FSharp.JsonSchemaCodeGen.fsproj" />
