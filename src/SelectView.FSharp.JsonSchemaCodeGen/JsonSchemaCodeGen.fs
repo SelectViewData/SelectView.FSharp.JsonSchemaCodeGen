@@ -187,7 +187,7 @@ module private SchemaValidator =
   let private constrain constraints parser =
     constraints |> List.choose id |> List.fold (fun parser constrain -> constrain parser) parser
 
-  let rec private parser schema : JsonParser<unit> =
+  let rec parser schema : JsonParser<unit> =
     match schema with
     | String constraints ->
       let raw =
@@ -483,6 +483,13 @@ module private SchemaParser =
       | None ->
         let! description = description path element
 
+        // Object parsers report every property they do not read, so a schema must forbid additional properties.
+        do!
+          if additionalProperties then
+            Error(UnsupportedSchemaShape(path, "Generated object parsers require additionalProperties=false."))
+          else
+            Ok()
+
         return
           Object {
             Required = required
@@ -710,42 +717,39 @@ module private Renderer =
   let private validateObject path (objectSchema: ObjectSchema) =
     let properties = objectSchema.Properties |> Seq.toList
 
-    if objectSchema.AdditionalProperties then
-      Error(UnsupportedSchemaShape(path, "Generated object parsers require additionalProperties=false."))
-    else
-      let propertyIdentifiers =
-        properties |> List.map (fun pair -> pair.Key, pascalCase pair.Key)
+    let propertyIdentifiers =
+      properties |> List.map (fun pair -> pair.Key, pascalCase pair.Key)
 
-      let bindingIdentifiers =
-        properties |> List.map (fun pair -> pair.Key, bindingName pair.Key)
+    let bindingIdentifiers =
+      properties |> List.map (fun pair -> pair.Key, bindingName pair.Key)
 
-      let invalidIdentifier kind identifiers =
-        identifiers
-        |> List.tryPick (fun (propertyName, identifier) ->
-          if isValidIdentifier identifier then
-            None
-          else
-            Some(
-              UnsupportedSchemaShape(
-                $"{path}.properties.{propertyName}",
-                $"Property name generates invalid F# {kind} identifier '{identifier}'."
-              )
-            ))
+    let invalidIdentifier kind identifiers =
+      identifiers
+      |> List.tryPick (fun (propertyName, identifier) ->
+        if isValidIdentifier identifier then
+          None
+        else
+          Some(
+            UnsupportedSchemaShape(
+              $"{path}.properties.{propertyName}",
+              $"Property name generates invalid F# {kind} identifier '{identifier}'."
+            )
+          ))
 
-      let collision kind identifiers =
-        validateUnique identifiers $"{path}.properties" (fun sourceNames ->
-          $"Property names '{sourceNames}' generate the same F# {kind} identifier.")
+    let collision kind identifiers =
+      validateUnique identifiers $"{path}.properties" (fun sourceNames ->
+        $"Property names '{sourceNames}' generate the same F# {kind} identifier.")
 
-      [
-        invalidIdentifier "field" propertyIdentifiers
-        invalidIdentifier "binding" bindingIdentifiers
-        collision "field" propertyIdentifiers
-        collision "binding" bindingIdentifiers
-      ]
-      |> List.tryPick id
-      |> function
-        | Some error -> Error error
-        | None -> Ok()
+    [
+      invalidIdentifier "field" propertyIdentifiers
+      invalidIdentifier "binding" bindingIdentifiers
+      collision "field" propertyIdentifiers
+      collision "binding" bindingIdentifiers
+    ]
+    |> List.tryPick id
+    |> function
+      | Some error -> Error error
+      | None -> Ok()
 
   let private validateOptions options =
     let namespaceSegments =
@@ -1072,7 +1076,7 @@ module {typeName} =
   let parser =
 {parser}"""
 
-  let render options schemaHash schema =
+  let render options schemaHash schemaJson schema =
     let nestedDefinitions =
       nestedObjects options schema
       |> List.map (fun (_, typeName, objectSchema) -> renderNestedObject typeName objectSchema)
@@ -1088,11 +1092,13 @@ module {typeName} =
 module {options.ModuleName} =
   let schemaHash = "{schemaHash}"
 
+  let schemaJson = {escapeString schemaJson}
+
   let parser =
 {indent 4 parser}
 
   let contract =
-    JsonContract.create schemaHash parser"""
+    JsonContract.create schemaHash schemaJson parser"""
 
     let body = nestedDefinitions @ [ root ] |> String.concat "\n\n"
 
@@ -1185,19 +1191,45 @@ module private SchemaHash =
     let hash = SHA256.HashData(Encoding.UTF8.GetBytes canonical) |> Convert.ToHexStringLower
     $"sha256:{hash}"
 
-/// Turns a JSON Schema document into F# source code.
+/// Turns a JSON Schema document into F# source code, or into a validator at run time.
 module JsonSchemaCodeGen =
-  /// Generates F# records, parsers and a JsonContract from a JSON Schema document.
-  /// Fails on any keyword or shape that the generator does not support.
-  let generate options (schemaJson: string) =
+  /// Parses a schema that the generator supports. Every failure, including invalid UTF-16 escapes
+  /// and duplicate keys, is a GeneratorError, so generate, compileValidator and computeSchemaHash never throw.
+  let private parse (schemaJson: string) =
     try
-      use document = JsonDocument.Parse(schemaJson)
-
-      Result.result {
-        let! schema = SchemaParser.parse document.RootElement
-        do! Renderer.validate options schema
-        return Renderer.render options (SchemaHash.compute schema) schema
-      }
+      use document = JsonDocument.Parse(schemaJson, JsonDocumentOptions(AllowDuplicateProperties = false))
+      SchemaParser.parse document.RootElement
     with
     | :? JsonException as ex -> Error(InvalidSchema ex.Message)
     | :? InvalidOperationException as ex -> Error(UnsupportedSchemaShape("$", ex.Message))
+
+  // CR and CRLF only appear between JSON tokens (they must be escaped inside strings), so this is lossless.
+  let private normalizeLineEndings (schemaJson: string) =
+    schemaJson.Replace("\r\n", "\n").Replace('\r', '\n')
+
+  /// Generates F# records, parsers and a JsonContract from a JSON Schema document.
+  /// Fails on any keyword or shape that the generator does not support.
+  /// The embedded schemaJson is the schema text with line endings normalized to LF.
+  let generate options (schemaJson: string) = Result.result {
+    let! schema = parse schemaJson
+    do! Renderer.validate options schema
+    return Renderer.render options (SchemaHash.compute schema) (normalizeLineEndings schemaJson) schema
+  }
+
+  /// The schemaHash that generate would emit for this schema. Rejects the same schemas as generate,
+  /// except property names that generate F# identifier errors or collisions, and nested type names
+  /// that collide. A lone surrogate escape is rejected only where the parser decodes the string, so
+  /// one in an ignored annotation such as "$schema" does not fail.
+  let computeSchemaHash (schemaJson: string) = parse schemaJson |> Result.map SchemaHash.compute
+
+  /// A contract that validates JSON against the schema at run time, with the same rules, paths and messages
+  /// as the parser that generate emits. Its SchemaJson is the schema text with line endings normalized to LF,
+  /// like the one generate embeds. Property names need not be valid F# identifiers and may collide once
+  /// turned into identifiers, since no code is generated.
+  let compileValidator (schemaJson: string) : Result<JsonContracts.JsonContract<unit>, GeneratorError> =
+    parse schemaJson
+    |> Result.map (fun schema ->
+      JsonContracts.JsonContract.create
+        (SchemaHash.compute schema)
+        (normalizeLineEndings schemaJson)
+        (SchemaValidator.parser schema))

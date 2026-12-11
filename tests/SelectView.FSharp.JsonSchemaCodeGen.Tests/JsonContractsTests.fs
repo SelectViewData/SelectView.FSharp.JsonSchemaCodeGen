@@ -40,7 +40,7 @@ let private sampleParser = JsonObject.parse {
   }
 }
 
-let private sampleContract = JsonContract.create "sha256:test" sampleParser
+let private sampleContract = JsonContract.create "sha256:test" "{}" sampleParser
 
 let private settingsParser = JsonObject.parse {
   let! batchSize = Field.required "batchSize" (Json.int32 |> Constraint.minimum 1)
@@ -55,7 +55,7 @@ let private sampleWithSettingsParser = JsonObject.parse {
 }
 
 let private sampleWithSettingsContract =
-  JsonContract.create "sha256:nested-test" sampleWithSettingsParser
+  JsonContract.create "sha256:nested-test" "{}" sampleWithSettingsParser
 
 let private parseElement (json: string) : Result<SampleParameters, JsonContractError list> =
   use doc = JsonDocument.Parse(json)
@@ -213,6 +213,13 @@ let ``parseString reports malformed JSON as MalformedJson at the root`` (json: s
     Assert.Equal(JsonContractErrorCode.MalformedJson, error.Code)
     Assert.StartsWith("Malformed JSON: ", error.Message)
   | other -> failwith $"Expected one MalformedJson error but got %A{other}."
+
+[<Fact>]
+let ``parse lets ObjectDisposedException from a disposed document propagate`` () =
+  let document = JsonDocument.Parse """{"durationSeconds":10}"""
+  let root = document.RootElement
+  document.Dispose()
+  Assert.Throws<ObjectDisposedException>(fun () -> JsonContract.parse sampleContract root |> ignore) |> ignore
 
 [<Fact>]
 let ``errors at the root use a readable message`` () =

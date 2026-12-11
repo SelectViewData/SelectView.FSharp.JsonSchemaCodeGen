@@ -1,14 +1,14 @@
 ---
 name: fsharp-json-schema-codegen
-description: Use when an F# project turns a checked-in JSON Schema file into F# records and a validating parser with SelectView.FSharp.JsonSchemaCodeGen - adding a JsonSchemaContract item, changing a *.schema.json file, using format, default or description in a schema, fixing a JSONSCHEMA build error (unsupported keyword or format, keyword on the wrong type, inconsistent bounds, invalid default, identifier collision), parsing JSON with JsonContract.parseString, reading JsonContractError results, or writing a JsonObject.parse parser by hand.
+description: Use when an F# project turns a checked-in JSON Schema file into F# records and a validating parser with SelectView.FSharp.JsonSchemaCodeGen - adding a JsonSchemaContract item, changing a *.schema.json file, using format, default or description in a schema, fixing a JSONSCHEMA build error (unsupported keyword or format, keyword on the wrong type, inconsistent bounds, invalid default, identifier collision), parsing JSON with JsonContract.parseString, validating against a schema known only at run time with JsonSchemaCodeGen.compileValidator, reading JsonContractError results, or writing a JsonObject.parse parser by hand.
 ---
 
 # F# contracts from JSON Schema
 
 `SelectView.FSharp.JsonSchemaCodeGen` generates an F# file from a JSON
 Schema file before each compile. The generated file has one record per
-object, a `JsonObject.parse` parser per record, a `schemaHash` and a
-`contract` value. The JSON Schema file is the source of truth. Requirements:
+object, a `JsonObject.parse` parser per record, a `schemaHash`, a
+`schemaJson` (the schema text, line endings normalized to LF) and a `contract` value. The JSON Schema file is the source of truth. Requirements:
 .NET 11 SDK.
 
 ## Set up
@@ -104,7 +104,14 @@ you already hold a `JsonElement`.
 12. To check that the committed file matches the schema, compare it with
    `JsonSchemaCodeGen.generate` in a test, or run
    `git diff --exit-code -- '*.g.fs'` after a CI build.
-13. The build regenerates a file only when its schema, the project file, the
+13. For a schema known only at run time, `JsonSchemaCodeGen.compileValidator
+   schemaJson` returns a `JsonContract<unit>` that gives the same result and
+   the same errors as the generated parser; `computeSchemaHash` gives the
+   generated `schemaHash`. Both reject the same schemas as `generate`,
+   except F#-only problems: property names that are not F# identifiers or
+   that collide as identifiers, and colliding nested type names. Use the
+   same package version where code is generated and where it validates.
+14. The build regenerates a file only when its schema, the project file, the
    package targets or the generator changed. Delete the `.g.fs` file to
    force regeneration.
 

@@ -1,10 +1,11 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <PackageId>SelectView.FSharp.JsonSchemaCodeGen</PackageId>
-    <Version>0.2.0</Version>
+    <Version>0.3.0</Version>
     <Authors>SelectView</Authors>
     <Copyright>Copyright (c) SelectView</Copyright>
-    <Description>Generate typed F# records and validating System.Text.Json parsers from JSON Schema files at build time. Includes the JsonContracts runtime, an MSBuild integration and a generator API.</Description>
+    <Description>Generate typed F# records and validating System.Text.Json parsers from JSON Schema files at build time, or compile a schema known only at run time into a validator with the same rules and errors. Includes the JsonContracts runtime, an MSBuild integration and a generator API.</Description>
+    <PackageReleaseNotes>0.3.0. Breaking: JsonContract has a new SchemaJson field and JsonContract.create takes it as a second parameter (create schemaHash schemaJson parser); pass "" for a hand-written contract without a schema file, and regenerate committed .g.fs files. New: JsonSchemaCodeGen.compileValidator and computeSchemaHash for run-time validation, JsonContract.emptyObject, and a schemaJson value (line endings normalized to LF) in generated files. JsonContract.parse and parseString return MalformedJson for lone surrogate escapes instead of throwing; schemas with duplicate keys are rejected as InvalidSchema; Constraint.pattern is culture-invariant.</PackageReleaseNotes>
     <PackageTags>fsharp;json-schema;jsonschema;codegen;system.text.json;validation;msbuild</PackageTags>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>
     <PublishRepositoryUrl>true</PublishRepositoryUrl>
